@@ -13,6 +13,7 @@ function adapterFromUrl(databaseUrl: string): PrismaMariaDb {
     password: decodeURIComponent(url.password),
     database: url.pathname.replace(/^\//, ''),
     connectionLimit: 10,
+    allowPublicKeyRetrieval: true,
   });
 }
 
