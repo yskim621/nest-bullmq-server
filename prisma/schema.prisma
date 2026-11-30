@@ -1,0 +1,143 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  DEAD_LETTER
+  CANCELLED
+}
+
+enum StepName {
+  ANALYZE
+  PLAN
+  RENDER
+  PUBLISH
+  NOTIFY
+}
+
+enum StepStatus {
+  PENDING
+  QUEUED
+  RUNNING
+  WAITING_CALLBACK
+  COMPLETED
+  DEAD_LETTER
+  CANCELLED
+}
+
+enum AttemptOutcome {
+  COMPLETED
+  TRANSIENT
+  HANG
+  PERMANENT
+  CANCELLED
+}
+
+enum FailureClass {
+  TRANSIENT
+  HANG
+  PERMANENT
+}
+
+model VideoJob {
+  id                 String    @id @default(uuid())
+  idempotencyKey     String    @unique @map("idempotency_key") @db.VarChar(191)
+  requestFingerprint String    @map("request_fingerprint") @db.Char(64)
+  status             JobStatus @default(QUEUED)
+  currentStep        StepName? @map("current_step")
+  priority           Int       @default(0)
+  sourceUrl          String    @map("source_url") @db.VarChar(2048)
+  title              String    @db.VarChar(512)
+  options            Json?
+  callbackUrl        String?   @map("callback_url") @db.VarChar(2048)
+  simulate           Json?
+  result             Json?
+  createdAt          DateTime  @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
+  completedAt        DateTime? @map("completed_at") @db.DateTime(3)
+
+  steps         VideoJobStep[]
+  platformPosts PlatformPost[]
+
+  @@index([status, createdAt])
+  @@map("video_jobs")
+}
+
+model VideoJobStep {
+  id                String        @id @default(uuid())
+  jobId             String        @map("job_id")
+  name              StepName
+  seq               Int
+  status            StepStatus    @default(PENDING)
+  attempt           Int           @default(0)
+  maxAttempts       Int           @map("max_attempts")
+  epoch             Int           @default(1)
+  claimedBy         String?       @map("claimed_by") @db.VarChar(191)
+  claimedUntil      DateTime?     @map("claimed_until") @db.DateTime(3)
+  availableAt       DateTime?     @map("available_at") @db.DateTime(3)
+  failureClass      FailureClass? @map("failure_class")
+  lastError         String?       @map("last_error") @db.Text
+  externalRequestId String?       @map("external_request_id") @db.VarChar(191)
+  output            Json?
+  startedAt         DateTime?     @map("started_at") @db.DateTime(3)
+  finishedAt        DateTime?     @map("finished_at") @db.DateTime(3)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.DateTime(3)
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.DateTime(3)
+
+  job      VideoJob      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  attempts StepAttempt[]
+
+  @@unique([jobId, name])
+  @@index([status, availableAt])
+  @@index([status, updatedAt])
+  @@index([externalRequestId])
+  @@map("video_job_steps")
+}
+
+model StepAttempt {
+  id         BigInt          @id @default(autoincrement())
+  stepId     String          @map("step_id")
+  attempt    Int
+  epoch      Int
+  workerId   String          @map("worker_id") @db.VarChar(191)
+  startedAt  DateTime        @default(now()) @map("started_at") @db.DateTime(3)
+  finishedAt DateTime?       @map("finished_at") @db.DateTime(3)
+  outcome    AttemptOutcome?
+  error      String?         @db.Text
+
+  step VideoJobStep @relation(fields: [stepId], references: [id], onDelete: Cascade)
+
+  @@index([stepId])
+  @@map("step_attempts")
+}
+
+model CallbackEvent {
+  id                String    @id @default(uuid())
+  providerRequestId String    @unique @map("provider_request_id") @db.VarChar(191)
+  payload           Json
+  receivedAt        DateTime  @default(now()) @map("received_at") @db.DateTime(3)
+  appliedAt         DateTime? @map("applied_at") @db.DateTime(3)
+
+  @@map("callback_events")
+}
+
+model PlatformPost {
+  id             String   @id @default(uuid())
+  jobId          String   @map("job_id")
+  platform       String   @db.VarChar(64)
+  platformPostId String   @unique @map("platform_post_id") @db.VarChar(191)
+  createdAt      DateTime @default(now()) @map("created_at") @db.DateTime(3)
+
+  job VideoJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, platform])
+  @@map("platform_posts")
+}
