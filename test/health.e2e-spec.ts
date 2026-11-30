@@ -16,6 +16,6 @@ describe('GET /health (e2e)', () => {
   it('returns ok with mysql reachable', async () => {
     const res = await request(app.getHttpServer()).get('/health').expect(200);
 
-    expect(res.body).toEqual({ ok: true, mysql: true });
+    expect(res.body).toEqual({ ok: true, mysql: true, redis: true });
   });
 });

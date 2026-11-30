@@ -1,7 +1,10 @@
+import { getQueueToken } from '@nestjs/bullmq';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { Queue } from 'bullmq';
 import { AppConfig } from '../../src/config/env.js';
 import { PrismaService } from '../../src/prisma/prisma.service.js';
+import { QUEUE_NAMES } from '../../src/queue/queue.constants.js';
 
 const TEST_ENV_DEFAULTS: Partial<Record<keyof AppConfig, string>> = {
   QUEUE_PREFIX: 'nq-test',
@@ -20,6 +23,14 @@ export async function truncateAll(prisma: PrismaService): Promise<void> {
   await prisma.stepAttempt.deleteMany();
   await prisma.videoJobStep.deleteMany();
   await prisma.videoJob.deleteMany();
+}
+
+export async function obliterateQueues(app: INestApplication): Promise<void> {
+  await Promise.all(
+    Object.values(QUEUE_NAMES).map((name) =>
+      app.get<Queue>(getQueueToken(name)).obliterate({ force: true }),
+    ),
+  );
 }
 
 export async function createTestApp(

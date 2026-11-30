@@ -5,8 +5,8 @@ import {
 } from './job-id.js';
 
 describe('step job id', () => {
-  it('builds <stepId>:<epoch>', () => {
-    expect(buildStepJobId('step-1', 3)).toBe('step-1:3');
+  it('builds <stepId>_<epoch>', () => {
+    expect(buildStepJobId('step-1', 3)).toBe('step-1_3');
   });
 
   it('round-trips', () => {
@@ -16,7 +16,11 @@ describe('step job id', () => {
     });
   });
 
-  it.each(['abc', 'a:b', ':1', 'a:', 'a:1:2', 'a:-1', 'a:1.5'])(
+  it('splits on the last underscore', () => {
+    expect(parseStepJobId('x_y_2')).toEqual({ stepId: 'x_y', epoch: 2 });
+  });
+
+  it.each(['abc', 'a_', '_1', 'a_-1', 'a_1.5'])(
     'returns null for %s',
     (jobId) => {
       expect(parseStepJobId(jobId)).toBeNull();
@@ -25,7 +29,7 @@ describe('step job id', () => {
 });
 
 describe('buildCallbackJobId', () => {
-  it('prefixes with cb:', () => {
-    expect(buildCallbackJobId('req-9')).toBe('cb:req-9');
+  it('prefixes with cb_', () => {
+    expect(buildCallbackJobId('req-9')).toBe('cb_req-9');
   });
 });

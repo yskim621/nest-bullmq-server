@@ -24,7 +24,7 @@ intent: wiki/raw/2026-11-30-job-queue-platform-intent.md
 
 **A. RDB 정본 + BullMQ 전달** (2026-11-30 사용자 승인). MySQL `video_jobs`/`video_job_steps`가 상태 정본이고 BullMQ는 단계별 큐로 실행만 전달한다. 페이로드는 단계 행 id 참조뿐이다.
 
-**정합 장치 A. 단계 행 = outbox + 재발행 스윕** (사용자 승인). 접수·전이 트랜잭션이 행을 `QUEUED`로 커밋한 뒤 `queue.add(jobId = "<stepId>:<epoch>")`를 호출한다. add가 실패하거나 Redis가 비어도 행이 남고, maintenance 스윕이 `QUEUED`인데 Redis에 없는 행을 다시 add한다. jobId가 행 id + epoch라 재발행은 멱등이다.
+**정합 장치 A. 단계 행 = outbox + 재발행 스윕** (사용자 승인). 접수·전이 트랜잭션이 행을 `QUEUED`로 커밋한 뒤 `queue.add(jobId = "<stepId>_<epoch>")`를 호출한다. add가 실패하거나 Redis가 비어도 행이 남고, maintenance 스윕이 `QUEUED`인데 Redis에 없는 행을 다시 add한다. jobId가 행 id + epoch라 재발행은 멱등이다.
 
 이유: 분석 세션 추론과 1:1 대응, Redis(appendonly=no) 유실에도 RDB에서 복구, "애플리케이션의 몫"이 코드로 드러남, Prisma 7 MariaDB 어댑터와 `@nestjs/outbox` 호환 미검증 리스크 회피.
 
@@ -33,7 +33,7 @@ intent: wiki/raw/2026-11-30-job-queue-platform-intent.md
 ```
 요청자 ──POST /jobs (Idempotency-Key)──> NestJS API (APP_ROLE=api|worker|all)
                                           │ 트랜잭션(READ COMMITTED): video_jobs + video_job_steps 5행(첫 단계 QUEUED, 나머지 PENDING)
-                                          │ 커밋 뒤: queue.add(name, {stepId}, {jobId: `${stepId}:${epoch}`, priority})
+                                          │ 커밋 뒤: queue.add(name, {stepId}, {jobId: `${stepId}_${epoch}`, priority})
                                           ▼
    Redis BullMQ 단계별 큐: video-analyze → video-plan → video-render → video-publish → video-notify
                                           │                     │ 렌더 공급자(스텁) 호출 전 WAITING_CALLBACK+external_request_id 커밋
@@ -53,7 +53,7 @@ intent: wiki/raw/2026-11-30-job-queue-platform-intent.md
 | stalled 회수(lock 갱신 실패 → waiting) | DLQ: RDB `DEAD_LETTER` 상태 + 조회·재투입·폐기 API |
 | `jobId` 중복 접수 방지, `removeOnComplete/Fail` | 접수 멱등(UNIQUE 키 + 요청 지문), 외부 부작용 멱등(provider_request_id, platform_post_id) |
 | `upsertJobScheduler` 반복 잡 | 콜백 vs 타임아웃 경합, lease heartbeat, Redis 유실 복구(스윕), 보관 주기 |
-| `manualRegistration` + `BullRegistrar`로 역할 분리 | 단계 타임아웃(AbortSignal), 취소 체크포인트 |
+| 역할별 동적 모듈 | 단계 타임아웃(AbortSignal), 취소 체크포인트 |
 
 ### 모듈
 
@@ -122,7 +122,7 @@ intent: wiki/raw/2026-11-30-job-queue-platform-intent.md
 
 ### 외부 콜백 흐름(render)
 
-공급자 호출 전 `WAITING_CALLBACK + external_request_id` 커밋 → 트랜잭션 밖에서 호출 → 공급자 스텁은 `simulate.renderCallback`이 `auto`면 지연 뒤 `CallbackService.receive()`를 직접 호출(e2e는 HTTP로도 보냄), `never`면 보내지 않음 → `POST /callbacks/render`는 `callback_events` upsert(중복이면 기존 반환) 후 즉시 200, `apply-callback` 잡(jobId `cb:<provider_request_id>`)을 render 큐에 add → apply 처리기가 CAS 전이 후 `applied_at` 기록, affected 0이면 "이미 처리/타임아웃" 로그만. 콜백이 행보다 먼저 오면 apply가 TRANSIENT로 재시도된다.
+공급자 호출 전 `WAITING_CALLBACK + external_request_id` 커밋 → 트랜잭션 밖에서 호출 → 공급자 스텁은 `simulate.renderCallback`이 `auto`면 지연 뒤 `CallbackService.receive()`를 직접 호출(e2e는 HTTP로도 보냄), `never`면 보내지 않음 → `POST /callbacks/render`는 `callback_events` upsert(중복이면 기존 반환) 후 즉시 200, `apply-callback` 잡(jobId `cb_<provider_request_id>`)을 render 큐에 add → apply 처리기가 CAS 전이 후 `applied_at` 기록, affected 0이면 "이미 처리/타임아웃" 로그만. 콜백이 행보다 먼저 오면 apply가 TRANSIENT로 재시도된다.
 
 ## 인터페이스
 
@@ -198,7 +198,7 @@ express 어댑터·포트 3200 / zod 검증 / 인프로세스 처리기 / BullMQ
 - 큐 트랜잭션은 `$transaction(fn, { isolationLevel: 'ReadCommitted' })`, 트랜잭션 안에서 네트워크 I/O(Redis add·외부 호출) 금지
 - 조건부 UPDATE(CAS)는 `$executeRaw`로 쓰고 항상 바뀌는 컬럼(`attempt`·`epoch`·`claimed_until`·`updated_at=NOW(3)`)을 포함한다. 시간 비교는 전부 DB `NOW(3)`
 - 설계 기본값을 그대로 쓴다: 포트 3200, prefix `nq`, lease 30s, heartbeat 10s, 단계 타임아웃 60s, 콜백 타임아웃 30s, 스윕 15s, 보관 7일, 백오프 base 1s·배수 2·상한 60s·full jitter, attempts 4, HANG 최대 2회, concurrency analyze 2·plan 2·render 8·publish 4·notify 4, `removeOnComplete {age: 3600}`·`removeOnFail {age: 86400}`
-- 큐 이름 `video-analyze`·`video-plan`·`video-render`·`video-publish`·`video-notify`·`video-maintenance`, 단계 잡 이름 `step`, 콜백 적용 잡 이름 `apply-callback`(render 큐), 단계 jobId `<stepId>:<epoch>`, 콜백 잡 jobId `cb:<providerRequestId>`, 스케줄러 id `reconcile`·`stale-lease`·`callback-timeout`·`retention`
+- 큐 이름 `video-analyze`·`video-plan`·`video-render`·`video-publish`·`video-notify`·`video-maintenance`, 단계 잡 이름 `step`, 콜백 적용 잡 이름 `apply-callback`(render 큐), 단계 jobId `<stepId>_<epoch>`, 콜백 잡 jobId `cb_<providerRequestId>`, 스케줄러 id `reconcile`·`stale-lease`·`callback-timeout`·`retention`
 - 주석을 쓰지 않는다(요청 시 제외). `any`·`as`·`!`·lint 억제 주석 지양
 
 ### 계획 단계 결정 (설계 보충)
@@ -260,12 +260,12 @@ express 어댑터·포트 3200 / zod 검증 / 인프로세스 처리기 / BullMQ
 - 생산: `class TransientError extends Error`, `class PermanentError extends Error`, `class HangError extends Error`(단계 타임아웃·AbortSignal 전용)
 - 생산: `computeBackoffMs(attempt: number, opts: { baseMs: number; maxMs: number; random?: () => number }): number` — `random() * min(maxMs, baseMs * 2^(attempt-1))`, attempt ≥ 1
 - 생산: `classifyFailure(err: unknown): FailureClass` — 설계 「에러 처리」 표: `PermanentError`·zod `ZodError`·Prisma `P2002`/`P2003`·HTTP 400/404(`{ status }` 가진 오류) → PERMANENT; `HangError`·`AbortError`(`err.name === 'AbortError'`) → HANG; `TransientError`·MySQL 1213/1205·`ECONNRESET`/`ETIMEDOUT`·HTTP 429/5xx·그 외 전부 → TRANSIENT
-- 생산: `buildStepJobId(stepId: string, epoch: number): string`(`${stepId}:${epoch}`), `parseStepJobId(jobId: string): { stepId: string; epoch: number } | null`, `buildCallbackJobId(providerRequestId: string): string`(`cb:${id}`)
+- 생산: `buildStepJobId(stepId: string, epoch: number): string`(`${stepId}_${epoch}`), `parseStepJobId(jobId: string): { stepId: string; epoch: number } | null`, `buildCallbackJobId(providerRequestId: string): string`(`cb_${id}`)
 - 생산: `deriveJobStatus(steps: ReadonlyArray<{ status: StepStatus }>, cancelled: boolean): JobStatus` — 설계 파생 규칙(DEAD_LETTER > CANCELLED > COMPLETED(전부) > RUNNING(RUNNING/WAITING_CALLBACK 하나라도) > QUEUED)
 - 생산: `requestFingerprint(method: string, path: string, body: unknown): string` — 키 정렬 canonical JSON의 sha256 hex
 - 생산: `STEP_ORDER: readonly StepName[]`(ANALYZE, PLAN, RENDER, PUBLISH, NOTIFY), `nextStep(name: StepName): StepName | null`, `queueNameOf(name: StepName): QueueName`
 
-- [ ] **Step 1: 실패하는 테스트 작성** — `backoff.spec`: `random: () => 1`일 때 attempt 1·2·7이 1000·2000·60000(상한); `random: () => 0`은 0; 100회 난수 결과가 `[0, 상한]` 안. `failure-classifier.spec`: 표의 각 신호 → 분류(최소 9케이스, 미분류 `new Error('x')` → TRANSIENT). `job-id.spec`: 왕복, `'abc'`·`'a:b'` → null. `job-status.spec`: 파생 5규칙 각 1케이스 + 우선순위(DEAD_LETTER와 RUNNING 공존 → DEAD_LETTER). `request-fingerprint.spec`: 키 순서 무관 동일, 본문 한 값 차이 → 다름, 64자 hex. `step-order.spec`: `nextStep('NOTIFY') === null`
+- [ ] **Step 1: 실패하는 테스트 작성** — `backoff.spec`: `random: () => 1`일 때 attempt 1·2·7이 1000·2000·60000(상한); `random: () => 0`은 0; 100회 난수 결과가 `[0, 상한]` 안. `failure-classifier.spec`: 표의 각 신호 → 분류(최소 9케이스, 미분류 `new Error('x')` → TRANSIENT). `job-id.spec`: 왕복, `'abc'`·`'a_b'` → null. `job-status.spec`: 파생 5규칙 각 1케이스 + 우선순위(DEAD_LETTER와 RUNNING 공존 → DEAD_LETTER). `request-fingerprint.spec`: 키 순서 무관 동일, 본문 한 값 차이 → 다름, 64자 hex. `step-order.spec`: `nextStep('NOTIFY') === null`
 - [ ] **Step 2: 실행** — `npm test -- src/pipeline src/jobs`, 기대: FAIL
 - [ ] **Step 3: 구현** — 위 시그니처대로. 순수 함수, Nest 의존 없음
 - [ ] **Step 4: 통과 확인** — `npm run lint && npm test`, 기대: PASS
@@ -448,4 +448,5 @@ taskIssues: (사용 안 함)
 ## 결정 기록
 
 - 2026-11-30 접근 A(RDB 정본 + BullMQ 전달), 정합 장치 A(단계 행 outbox + 재발행 스윕), 섹션 1~5 사용자 승인
+- 2026-12-01 jobId 구분자를 `:`에서 `_`로 변경(Task 3 실측: bullmq 6.7 `Job.validateOptions`가 `:` 포함 custom jobId를 거부, 3토막 예외는 삭제 예고된 호환 경로). 단계 `<stepId>_<epoch>`, 콜백 `cb_<providerRequestId>`
 - 2026-12-01 설계 통합본 사용자 승인 (이전 세션 승인 질문이 네트워크 중단으로 유실되어 재확인). 브랜치 `feature/job-queue-platform`, in-place(빈 main이라 worktree 불가)
