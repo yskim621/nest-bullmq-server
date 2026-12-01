@@ -1,7 +1,8 @@
 ---
 type: decision
 project: shared
-status: approved
+status: published
+published: 2026-12-01
 approved: 2026-12-01
 intent: wiki/raw/2026-12-01-queue-resilience-hardening-intent.md
 ---
@@ -268,8 +269,22 @@ taskIssues: (사용 안 함)
 
 - Artifact 리뷰: md
 
+## 완료 증거 (2026-12-01)
+
+| # | intent DoD | 증명 |
+|---|---|---|
+| 1 | 429 시 큐 일시 정지 + 큐별 limiter env | `worker-options.spec`(limiter), `step-processor.base.spec` 429 케이스 5건, `simulation.spec` rate_limited, `test/rate-limit.e2e-spec.ts` 2건(되감기 뒤 attempt 1·시도 행 1·큐 pause TTL 관측) |
+| 2 | 테넌트 상한 초과분 지연·타 테넌트 미차단·attempt 미소모 | `test/tenant-fairness.e2e-spec.ts`, `step-processor.base.spec` 테넌트 게이트, `test/step-state-machine.e2e-spec.ts` countActiveForTenant |
+| 3 | WAITING_REVIEW 대기·승인 시 PLAN 새 버전+RENDER만 재큐·반려 CANCELLED | `test/review.e2e-spec.ts` 4건, `review.processor.spec` 2건, `jobs.service.spec` review 7건 |
+| 4 | DEAD_LETTER 알람 1회(웹훅/로그) | `test/alerts.e2e-spec.ts` 4건(PERMANENT·소진·재투입 후 재소진 누적·실패 콜백·sink reject), `webhook-alert.sink.spec`, `log-alert.sink.spec` |
+| 5 | correlation id 관통 + 단계별 시도·실패율·소요·비용 지표 | `test/jobs-api.e2e-spec.ts` X-Correlation-Id 3곳, `log-tag.spec`, `test/metrics.e2e-spec.ts`, `metrics.service.spec` |
+| 6 | render 요청 id `<stepId>_<epoch>` 결정적 | `render.processor.spec` 2건 |
+| 7 | README 분담표·API·상태 머신·env·Durable Workflow 절 | `README.md` 2·4·6·7·10·11·14·15절(사람 확인) |
+| 8 | lint·build·test·e2e 통과 | 2026-12-01 HEAD 692d207: 단위 204·e2e 84 PASS, `PORT=3296` 스모크(reviewRequired 접수→WAITING_REVIEW→approve→6단계 COMPLETED·costCents 28·metrics 일치) |
+
 ## 결정 기록
 
+- 2026-12-01 구현 완료. 최종 리뷰: 태스크 6개 전부 태스크별 리뷰 통과(수정 라운드 0), 인터페이스 교차 검증은 전체 게이트로 확인. 이연 Minor: `AttemptOutcome.RATE_LIMITED` 미사용(429 되감기가 시도 행을 지워 `rateLimited` 지표 항상 0), REVIEW `avgDurationMs`에 사람 대기 포함, review e2e의 approve 직후 RENDER QUEUED 단언 플레이크 가능, `previousPlan`은 plan 없는 승인에도 기록, stale/callback-timeout 소진 알람은 공유 래퍼로만 검증, jobs-api 테스트 이름 "creates 5 steps" 낡음, 테넌트 게이트는 soft gate
 - 2026-12-01 Task 5: `step_attempts.started_at`을 클라이언트 `now()`가 아니라 claim CAS가 쓴 DB `NOW(3)` 값으로 기록. 이 호스트는 DB 시계가 앱보다 100~200ms 느려 짧은 단계의 평균 소요가 음수로 나왔다 — 시간은 전부 DB 시계라는 기존 규약에 맞춘 것.
 - 2026-12-01 Task 2: 429 되감기 뒤 `Worker.RateLimitError()` 대신 `job.moveToDelayed(now+RATE_LIMIT_PAUSE_MS, token)` + `DelayedError`. 실측: bullmq 6.7의 `moveJobFromActiveToWait`가 priority>0 잡을 `pushBackJobWithPriority`로 되돌릴 때 marker를 갱신하지 않아 워커가 `drainDelay`(5s)까지 깨어나지 않는다(이 레포의 단계 잡은 전부 priority를 가짐). `Queue.rateLimit`로 큐 전체 pause는 유지, attempts 미소모도 동일. 테넌트 공정성 e2e는 check-then-claim 레이스를 피하도록 A1 RUNNING 확인 뒤 A2·A3·B 동시 접수로 구성.
 - 2026-12-01 intent 수락, 테넌트 식별 = 본문 `tenantId`, HITL = PLAN 뒤 REVIEW 단계 + `reviewRequired`, in-place 브랜치 (사용자 선택); 알람 = `ALERT_WEBHOOK_URL`/로그 (에이전트 기본값)
