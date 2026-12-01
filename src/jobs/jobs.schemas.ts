@@ -1,0 +1,37 @@
+import { z } from 'zod';
+import { JobStatus } from '../generated/prisma/enums.js';
+
+const simulatedFailure = z.enum(['transient', 'permanent', 'hang']).optional();
+
+export const simulateSchema = z.object({
+  analyze: simulatedFailure,
+  plan: simulatedFailure,
+  render: simulatedFailure,
+  publish: simulatedFailure,
+  notify: simulatedFailure,
+  transientFailures: z.number().int().min(1).default(1),
+  renderCallback: z.enum(['auto', 'never']).default('auto'),
+  renderStatus: z.enum(['succeeded', 'failed', 'unknown']).default('unknown'),
+});
+
+export type SimulateOptions = z.infer<typeof simulateSchema>;
+
+export const createJobSchema = z.object({
+  sourceUrl: z.url(),
+  title: z.string().min(1).max(256),
+  options: z.record(z.string(), z.json()).optional(),
+  callbackUrl: z.url().optional(),
+  priority: z.number().int().min(0).max(10).default(0),
+  simulate: simulateSchema.optional(),
+});
+
+export type CreateJobDto = z.infer<typeof createJobSchema>;
+
+export const idempotencyKeySchema = z.string().min(1).max(128);
+
+export const listJobsQuerySchema = z.object({
+  status: z.enum(JobStatus).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export type ListJobsQuery = z.infer<typeof listJobsQuerySchema>;
