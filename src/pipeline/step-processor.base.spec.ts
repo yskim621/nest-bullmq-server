@@ -1,0 +1,331 @@
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { UnrecoverableError } from 'bullmq';
+import { loadConfig } from '../config/env.js';
+import { VideoJob, VideoJobStep } from '../generated/prisma/client.js';
+import {
+  FailureClass,
+  JobStatus,
+  StepName,
+  StepStatus,
+} from '../generated/prisma/enums.js';
+import { PrismaService } from '../prisma/prisma.service.js';
+import { HangError, TransientError } from './errors.js';
+import { StepDispatcher } from './step-dispatcher.js';
+import {
+  StepContext,
+  StepJob,
+  StepOutcome,
+  StepProcessorBase,
+} from './step-processor.base.js';
+import { NextStep, StepStateMachine } from './step-state-machine.js';
+
+const WORKER_ID = 'worker-test';
+const STEP_ID = 'step-1';
+const JOB_ID = 'job-1';
+const NOW = new Date('2026-01-01T00:00:00.000Z');
+
+const cfg = loadConfig({
+  DATABASE_URL: 'mysql://u:p@localhost:3306/db',
+  WORKER_ID,
+  HEARTBEAT_MS: '5',
+  STEP_TIMEOUT_MS: '30',
+});
+
+const job: VideoJob = {
+  id: JOB_ID,
+  idempotencyKey: 'key',
+  requestFingerprint: 'f'.repeat(64),
+  status: JobStatus.QUEUED,
+  currentStep: StepName.ANALYZE,
+  priority: 7,
+  sourceUrl: 'https://example.com/video.mp4',
+  title: 'My video',
+  options: null,
+  callbackUrl: null,
+  simulate: {
+    analyze: 'transient',
+    transientFailures: 1,
+    renderCallback: 'auto',
+    renderStatus: 'unknown',
+  },
+  result: null,
+  createdAt: NOW,
+  updatedAt: NOW,
+  completedAt: null,
+};
+
+const stepRow = (overrides: Partial<VideoJobStep> = {}): VideoJobStep => ({
+  id: STEP_ID,
+  jobId: JOB_ID,
+  name: StepName.ANALYZE,
+  seq: 1,
+  status: StepStatus.QUEUED,
+  attempt: 0,
+  maxAttempts: 4,
+  epoch: 1,
+  claimedBy: null,
+  claimedUntil: null,
+  availableAt: NOW,
+  failureClass: null,
+  lastError: null,
+  externalRequestId: null,
+  output: null,
+  startedAt: null,
+  finishedAt: null,
+  createdAt: NOW,
+  updatedAt: NOW,
+  ...overrides,
+});
+
+const claimedStep = stepRow({
+  status: StepStatus.RUNNING,
+  attempt: 2,
+  claimedBy: WORKER_ID,
+});
+const owner = { workerId: WORKER_ID, attempt: 2 };
+const next: NextStep = {
+  id: 'step-2',
+  name: StepName.PLAN,
+  epoch: 1,
+  priority: 7,
+};
+
+@Injectable()
+class TestProcessor extends StepProcessorBase {
+  readonly stepName = StepName.ANALYZE;
+  runImpl = vi.fn<(ctx: StepContext) => Promise<StepOutcome>>();
+
+  run(ctx: StepContext): Promise<StepOutcome> {
+    return this.runImpl(ctx);
+  }
+}
+
+const stepJob = (jobId = `${STEP_ID}_1`, name = 'step'): StepJob => ({
+  name,
+  data: { stepId: STEP_ID },
+  opts: { jobId },
+});
+
+async function build(
+  row: (VideoJobStep & { job: VideoJob }) | null = { ...stepRow(), job },
+) {
+  const findUnique = vi.fn().mockResolvedValue(row);
+  const sm = {
+    claim: vi
+      .fn()
+      .mockResolvedValue({
+        claimed: true,
+        step: claimedStep,
+        attemptsTotal: 3,
+      }),
+    heartbeat: vi.fn().mockResolvedValue(true),
+    isJobCancelled: vi.fn().mockResolvedValue(false),
+    complete: vi.fn().mockResolvedValue({ next: null, jobCompleted: true }),
+    fail: vi.fn().mockResolvedValue({ decision: 'retry', availableAt: NOW }),
+    markWaitingCallback: vi.fn().mockResolvedValue(true),
+  };
+  const dispatcher = { enqueueStep: vi.fn().mockResolvedValue(undefined) };
+  const moduleRef = await Test.createTestingModule({
+    providers: [
+      TestProcessor,
+      { provide: PrismaService, useValue: { videoJobStep: { findUnique } } },
+      { provide: StepStateMachine, useValue: sm },
+      { provide: StepDispatcher, useValue: dispatcher },
+      {
+        provide: ConfigService,
+        useValue: { get: (key: keyof typeof cfg) => cfg[key] },
+      },
+    ],
+  }).compile();
+  const processor = moduleRef.get(TestProcessor);
+  processor.runImpl.mockResolvedValue({
+    kind: 'completed',
+    output: { ok: true },
+  });
+  return { processor, findUnique, sm, dispatcher };
+}
+
+describe('StepProcessorBase.processStep', () => {
+  it('rejects unknown job names with UnrecoverableError without touching the state machine', async () => {
+    const { processor, sm, findUnique } = await build();
+
+    await expect(
+      processor.processStep(stepJob(`${STEP_ID}_1`, 'other')),
+    ).rejects.toBeInstanceOf(UnrecoverableError);
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(sm.claim).not.toHaveBeenCalled();
+  });
+
+  it('is a no-op when the step row is missing', async () => {
+    const { processor, sm } = await build(null);
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+    expect(sm.claim).not.toHaveBeenCalled();
+    expect(processor.runImpl).not.toHaveBeenCalled();
+  });
+
+  it('is a no-op when the jobId epoch differs from the row epoch', async () => {
+    const { processor, sm } = await build({ ...stepRow({ epoch: 2 }), job });
+
+    await expect(
+      processor.processStep(stepJob(`${STEP_ID}_1`)),
+    ).resolves.toBeUndefined();
+    expect(sm.claim).not.toHaveBeenCalled();
+    expect(processor.runImpl).not.toHaveBeenCalled();
+  });
+
+  it('claims with the row id, epoch and WORKER_ID and returns without running when the claim fails', async () => {
+    const { processor, sm } = await build();
+    sm.claim.mockResolvedValue({ claimed: false, reason: 'not_claimable' });
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+    expect(sm.claim).toHaveBeenCalledWith(STEP_ID, 1, WORKER_ID);
+    expect(processor.runImpl).not.toHaveBeenCalled();
+    expect(sm.complete).not.toHaveBeenCalled();
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('returns without running, completing or failing when the job was cancelled after the claim', async () => {
+    const { processor, sm } = await build();
+    sm.isJobCancelled.mockResolvedValue(true);
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+    expect(sm.isJobCancelled).toHaveBeenCalledWith(JOB_ID);
+    expect(processor.runImpl).not.toHaveBeenCalled();
+    expect(sm.complete).not.toHaveBeenCalled();
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('passes job, claimed step, attempt, attemptsTotal, parsed simulate and an AbortSignal to run', async () => {
+    const { processor } = await build();
+
+    await processor.processStep(stepJob());
+
+    expect(processor.runImpl).toHaveBeenCalledTimes(1);
+    const ctx = processor.runImpl.mock.calls[0][0];
+    expect(ctx.job).toEqual(job);
+    expect(ctx.step).toEqual(claimedStep);
+    expect(ctx.attempt).toBe(2);
+    expect(ctx.attemptsTotal).toBe(3);
+    expect(ctx.simulate).toEqual(job.simulate);
+    expect(ctx.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('completes with the owner and output, then enqueues the next step only after complete resolved', async () => {
+    const { processor, sm, dispatcher } = await build();
+    const order: string[] = [];
+    sm.complete.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      order.push('complete');
+      return { next, jobCompleted: false };
+    });
+    dispatcher.enqueueStep.mockImplementation(async () => {
+      order.push('enqueue');
+    });
+
+    await processor.processStep(stepJob());
+
+    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true });
+    expect(dispatcher.enqueueStep).toHaveBeenCalledWith(next, 7);
+    expect(order).toEqual(['complete', 'enqueue']);
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('does not enqueue anything when the job is completed (no next step)', async () => {
+    const { processor, dispatcher } = await build();
+
+    await processor.processStep(stepJob());
+
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+  });
+
+  it('returns normally without enqueueing when complete reports lost ownership (null)', async () => {
+    const { processor, sm, dispatcher } = await build();
+    sm.complete.mockResolvedValue(null);
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+  });
+
+  it('marks waiting_callback with the external request id', async () => {
+    const { processor, sm, dispatcher } = await build();
+    processor.runImpl.mockResolvedValue({
+      kind: 'waiting_callback',
+      externalRequestId: 'req-9',
+    });
+
+    await processor.processStep(stepJob());
+
+    expect(sm.markWaitingCallback).toHaveBeenCalledWith(
+      STEP_ID,
+      owner,
+      'req-9',
+    );
+    expect(sm.complete).not.toHaveBeenCalled();
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+  });
+
+  it('on failure with retry: records the classified failure and rethrows the original error', async () => {
+    const { processor, sm } = await build();
+    const boom = new TransientError('upstream 503');
+    processor.runImpl.mockRejectedValue(boom);
+
+    await expect(processor.processStep(stepJob())).rejects.toBe(boom);
+    expect(sm.fail).toHaveBeenCalledWith(STEP_ID, owner, {
+      failureClass: FailureClass.TRANSIENT,
+      error: 'upstream 503',
+    });
+  });
+
+  it('on failure with dead_letter: throws UnrecoverableError carrying the message', async () => {
+    const { processor, sm } = await build();
+    processor.runImpl.mockRejectedValue(new Error('bad input'));
+    sm.fail.mockResolvedValue({ decision: 'dead_letter' });
+
+    const rejection = processor.processStep(stepJob());
+    await expect(rejection).rejects.toBeInstanceOf(UnrecoverableError);
+    await expect(rejection).rejects.toThrow('bad input');
+  });
+
+  it('on failure when fail reports lost ownership (null): resolves without throwing', async () => {
+    const { processor, sm } = await build();
+    processor.runImpl.mockRejectedValue(new Error('late'));
+    sm.fail.mockResolvedValue(null);
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+  });
+
+  it('treats a run that outlives STEP_TIMEOUT_MS as HANG and rethrows HangError on retry', async () => {
+    const { processor, sm } = await build();
+    processor.runImpl.mockImplementation(
+      () => new Promise<StepOutcome>(() => undefined),
+    );
+
+    await expect(processor.processStep(stepJob())).rejects.toBeInstanceOf(
+      HangError,
+    );
+    expect(sm.fail).toHaveBeenCalledWith(STEP_ID, owner, {
+      failureClass: FailureClass.HANG,
+      error: expect.stringContaining('30'),
+    });
+    expect(sm.complete).not.toHaveBeenCalled();
+  });
+
+  it('heartbeats with the owner every HEARTBEAT_MS while running and stops afterwards', async () => {
+    const { processor, sm } = await build();
+    processor.runImpl.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { kind: 'completed', output: {} };
+    });
+
+    await processor.processStep(stepJob());
+
+    expect(sm.heartbeat).toHaveBeenCalledWith(STEP_ID, WORKER_ID, 2);
+    const beats = sm.heartbeat.mock.calls.length;
+    expect(beats).toBeGreaterThanOrEqual(2);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(sm.heartbeat).toHaveBeenCalledTimes(beats);
+  });
+});

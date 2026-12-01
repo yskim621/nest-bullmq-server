@@ -1,0 +1,224 @@
+import { WorkerHost } from '@nestjs/bullmq';
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Job, UnrecoverableError } from 'bullmq';
+import { AppConfig } from '../config/env.js';
+import { Prisma, VideoJob, VideoJobStep } from '../generated/prisma/client.js';
+import { StepName } from '../generated/prisma/enums.js';
+import { SimulateOptions, simulateSchema } from '../jobs/jobs.schemas.js';
+import { PrismaService } from '../prisma/prisma.service.js';
+import { JOB_NAMES } from '../queue/queue.constants.js';
+import { HangError } from './errors.js';
+import { classifyFailure } from './failure-classifier.js';
+import { parseStepJobId } from './job-id.js';
+import { StepDispatcher } from './step-dispatcher.js';
+import { StepOwner, StepStateMachine } from './step-state-machine.js';
+
+export type StepContext = {
+  job: VideoJob;
+  step: VideoJobStep;
+  attempt: number;
+  attemptsTotal: number;
+  simulate: SimulateOptions | null;
+  signal: AbortSignal;
+};
+
+export type StepOutcome =
+  | { kind: 'completed'; output: Prisma.InputJsonValue }
+  | { kind: 'waiting_callback'; externalRequestId: string };
+
+export type StepJobData = { stepId: string };
+
+export type StepJob = Pick<Job<StepJobData>, 'name' | 'data' | 'opts'>;
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(new HangError(`step did not finish within ${timeoutMs}ms`));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    void promise
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+@Injectable()
+export abstract class StepProcessorBase extends WorkerHost {
+  protected readonly logger = new Logger(this.constructor.name);
+  abstract readonly stepName: StepName;
+
+  constructor(
+    protected readonly prisma: PrismaService,
+    protected readonly stateMachine: StepStateMachine,
+    protected readonly dispatcher: StepDispatcher,
+    protected readonly config: ConfigService<AppConfig, true>,
+  ) {
+    super();
+  }
+
+  abstract run(ctx: StepContext): Promise<StepOutcome>;
+
+  process(job: Job<StepJobData>): Promise<void> {
+    return this.processStep(job);
+  }
+
+  async processStep(job: StepJob): Promise<void> {
+    if (job.name !== JOB_NAMES.STEP) {
+      throw new UnrecoverableError(
+        `unexpected job name "${job.name}" on ${this.stepName} queue`,
+      );
+    }
+    const parsed =
+      job.opts.jobId === undefined ? null : parseStepJobId(job.opts.jobId);
+    if (!parsed) {
+      throw new UnrecoverableError(`malformed step jobId "${job.opts.jobId}"`);
+    }
+
+    const row = await this.prisma.videoJobStep.findUnique({
+      where: { id: job.data.stepId },
+      include: { job: true },
+    });
+    if (!row) {
+      this.logger.warn(`step ${job.data.stepId} not found; skipping`);
+      return;
+    }
+    if (row.epoch !== parsed.epoch) {
+      this.logger.log(
+        `step ${row.id} is at epoch ${row.epoch}, job carries ${parsed.epoch}; skipping stale job`,
+      );
+      return;
+    }
+
+    const workerId = this.config.get('WORKER_ID', { infer: true });
+    const claimed = await this.stateMachine.claim(
+      row.id,
+      parsed.epoch,
+      workerId,
+    );
+    if (!claimed.claimed) {
+      this.logger.log(
+        `step ${row.id} not claimed (${claimed.reason}); skipping`,
+      );
+      return;
+    }
+    const step = claimed.step;
+    const owner: StepOwner = { workerId, attempt: step.attempt };
+    const heartbeat = this.startHeartbeat(step.id, owner);
+    try {
+      if (await this.stateMachine.isJobCancelled(step.jobId)) {
+        this.logger.log(
+          `job ${step.jobId} cancelled; abandoning step ${step.id}`,
+        );
+        return;
+      }
+      const simulate = simulateSchema.nullable().parse(row.job.simulate);
+      const timeoutMs = this.config.get('STEP_TIMEOUT_MS', { infer: true });
+      const signal = AbortSignal.timeout(timeoutMs);
+      const outcome = await withTimeout(
+        this.run({
+          job: row.job,
+          step,
+          attempt: step.attempt,
+          attemptsTotal: claimed.attemptsTotal,
+          simulate,
+          signal,
+        }),
+        signal,
+        timeoutMs,
+      );
+      await this.settle(step.id, owner, outcome);
+    } catch (error) {
+      await this.handleFailure(step.id, owner, error);
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  private async settle(
+    stepId: string,
+    owner: StepOwner,
+    outcome: StepOutcome,
+  ): Promise<void> {
+    if (outcome.kind === 'waiting_callback') {
+      const marked = await this.stateMachine.markWaitingCallback(
+        stepId,
+        owner,
+        outcome.externalRequestId,
+      );
+      if (!marked) {
+        this.logger.warn(
+          `step ${stepId} lost ownership before WAITING_CALLBACK`,
+        );
+      }
+      return;
+    }
+    const result = await this.stateMachine.complete(
+      stepId,
+      owner,
+      outcome.output,
+    );
+    if (!result) {
+      this.logger.warn(`step ${stepId} lost ownership before COMPLETED`);
+      return;
+    }
+    if (result.next) {
+      await this.dispatcher.enqueueStep(result.next, result.next.priority);
+    }
+  }
+
+  private async handleFailure(
+    stepId: string,
+    owner: StepOwner,
+    error: unknown,
+  ): Promise<void> {
+    const failureClass = classifyFailure(error);
+    const message = messageOf(error);
+    const decision = await this.stateMachine.fail(stepId, owner, {
+      failureClass,
+      error: message,
+    });
+    if (!decision) {
+      this.logger.warn(
+        `step ${stepId} lost ownership before failure was recorded (${failureClass}: ${message})`,
+      );
+      return;
+    }
+    if (decision.decision === 'retry') throw error;
+    throw new UnrecoverableError(message);
+  }
+
+  private startHeartbeat(stepId: string, owner: StepOwner): NodeJS.Timeout {
+    return setInterval(
+      () => {
+        void this.stateMachine
+          .heartbeat(stepId, owner.workerId, owner.attempt)
+          .then(
+            (alive) => {
+              if (!alive) {
+                this.logger.warn(
+                  `heartbeat for step ${stepId} attempt ${owner.attempt} rejected: ownership lost`,
+                );
+              }
+            },
+            (error: unknown) =>
+              this.logger.warn(
+                `heartbeat for step ${stepId} failed: ${messageOf(error)}`,
+              ),
+          );
+      },
+      this.config.get('HEARTBEAT_MS', { infer: true }),
+    );
+  }
+}

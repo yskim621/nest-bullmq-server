@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { getQueueToken } from '@nestjs/bullmq';
 import { INestApplication, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';

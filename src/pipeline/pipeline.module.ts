@@ -1,10 +1,33 @@
-import { Module } from '@nestjs/common';
+import { DynamicModule, Module } from '@nestjs/common';
+import { ProvidersModule } from '../providers/providers.module.js';
 import { QueueModule } from '../queue/queue.module.js';
+import { AnalyzeProcessor } from './processors/analyze.processor.js';
+import { NotifyProcessor } from './processors/notify.processor.js';
+import { PlanProcessor } from './processors/plan.processor.js';
+import { PublishProcessor } from './processors/publish.processor.js';
+import { RenderProcessor } from './processors/render.processor.js';
 import { StepStateMachine } from './step-state-machine.js';
 
-@Module({
-  imports: [QueueModule],
-  providers: [StepStateMachine],
-  exports: [StepStateMachine, QueueModule],
-})
-export class PipelineModule {}
+const STEP_PROCESSORS = [
+  AnalyzeProcessor,
+  PlanProcessor,
+  RenderProcessor,
+  PublishProcessor,
+  NotifyProcessor,
+];
+
+@Module({})
+export class PipelineModule {
+  static forRoot(options: { workers: boolean }): DynamicModule {
+    return {
+      module: PipelineModule,
+      global: true,
+      imports: [QueueModule, ProvidersModule],
+      providers: [
+        StepStateMachine,
+        ...(options.workers ? STEP_PROCESSORS : []),
+      ],
+      exports: [StepStateMachine, QueueModule],
+    };
+  }
+}

@@ -11,7 +11,7 @@ describe('QueueModule (e2e)', () => {
   let app: INestApplication;
 
   beforeAll(async () => {
-    app = await createTestApp();
+    app = await createTestApp({ APP_ROLE: 'api' });
   });
 
   beforeEach(async () => {

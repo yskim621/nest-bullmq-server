@@ -1,0 +1,52 @@
+import { Prisma } from '../generated/prisma/client.js';
+import { SimulateOptions } from '../jobs/jobs.schemas.js';
+
+export const LLM_ANALYZER = Symbol('LLM_ANALYZER');
+export const RENDER_PROVIDER = Symbol('RENDER_PROVIDER');
+export const PUBLISH_PLATFORM = Symbol('PUBLISH_PLATFORM');
+export const WEBHOOK_SENDER = Symbol('WEBHOOK_SENDER');
+export const RENDER_CALLBACK_SINK = Symbol('RENDER_CALLBACK_SINK');
+
+export interface LlmAnalyzer {
+  analyze(
+    input: { sourceUrl: string; title: string },
+    signal: AbortSignal,
+  ): Promise<{ transcript: string; summary: string }>;
+}
+
+export type RenderStatus = 'succeeded' | 'failed' | 'unknown';
+
+export interface RenderProvider {
+  submit(
+    input: {
+      jobId: string;
+      plan: Prisma.JsonValue | null;
+      simulate: SimulateOptions | null;
+    },
+    signal: AbortSignal,
+  ): Promise<{ requestId: string }>;
+  getStatus(requestId: string): Promise<RenderStatus>;
+}
+
+export interface PublishPlatform {
+  readonly platform: string;
+  publish(
+    input: { jobId: string; title: string },
+    signal: AbortSignal,
+  ): Promise<{ platformPostId: string }>;
+}
+
+export interface WebhookSender {
+  send(url: string, payload: unknown, signal: AbortSignal): Promise<void>;
+}
+
+export type RenderCallbackPayload = {
+  providerRequestId: string;
+  status: 'succeeded' | 'failed';
+  outputUrl?: string;
+  error?: string;
+};
+
+export interface RenderCallbackSink {
+  receive(payload: RenderCallbackPayload): Promise<unknown>;
+}
