@@ -110,6 +110,164 @@ TENANT_MAX_ACTIVE 2 / TENANT_DEFER_MS 1000 / RATE_LIMIT_PAUSE_MS 5000 / limiter 
 - 🟡 `step_attempts` 행 삭제(429 release)가 `attemptsTotal` 기반 시뮬레이션과 엮임 — 429 시뮬레이션은 메모리 카운터로 분리.
 - 🟢 REVIEW 단계 추가로 기존 e2e 단언(단계 5개) 갱신 필요 — 계획에 포함.
 
+## 구현 계획
+
+**목표:** 설계 1~7절을 6개 태스크로 구현해 intent DoD 8항목을 `npm run lint`·`npm run build`·`npm test`·`npm run test:e2e`로 증명한다. 기존 e2e 67건은 단언 갱신(단계 5→6) 외에는 그대로 통과한다.
+**아키텍처:** 기존 RDB 정본 + BullMQ 전달 구조를 유지하고 ① 처리기 베이스에 claim 전 테넌트 게이트와 429 분기를 끼우고 ② REVIEW 단계를 파이프라인에 삽입하고 ③ 상태 머신의 DEAD_LETTER 전이 뒤에 알람 호출을 두고 ④ 시도 행에 비용을 적어 지표를 집계한다. 변경 범위·영향 컴포넌트는 설계 「변경 범위」 표가 정본이다.
+**기술 스택:** 기존과 동일(NestJS 12 ESM, Prisma 7, bullmq 6.7, zod 4, vitest 4).
+
+### 전역 제약 (Global Constraints)
+- 기존 통합본(`wiki/raw/2026-11-30-job-queue-platform.md`)의 전역 제약 전부 유지: ESM `.js` import, 주석 금지, `any`·`as`·`!`·lint 억제 금지, CAS는 `$executeRaw` + `NOW(3)`, 트랜잭션 안 네트워크 I/O 금지, jobId 구분자 `_`
+- 스키마 변경 뒤 `npm run db:generate && npm run db:migrate:diff && npm run db:push`를 한 번에 돌린다(운영 데이터 없음, `0_init` 재생성)
+- 큐·단계 상수: `QUEUE_NAMES.REVIEW = 'video-review'`, `STEP_ORDER = [ANALYZE, PLAN, REVIEW, RENDER, PUBLISH, NOTIFY]`(seq 1~6)
+- 설정 기본값: `TENANT_MAX_ACTIVE 2`, `TENANT_DEFER_MS 1000`, `RATE_LIMIT_PAUSE_MS 5000`, `RATE_LIMIT_<STEP>_MAX` analyze 10·plan 20·review 50·render 5·publish 10·notify 20, `RATE_LIMIT_<STEP>_DURATION_MS 1000`, `CONCURRENCY_REVIEW 4`, `ATTEMPTS_REVIEW 4`, `ALERT_WEBHOOK_URL` 선택(빈 값 허용)
+- e2e 기본 타이밍(`test/helpers/db.ts`)에 `TENANT_DEFER_MS='200'`, `RATE_LIMIT_PAUSE_MS='300'`을 추가하고, 테넌트·레이트리밋 테스트는 자기 파일에서 `createTestApp` overrides로 상한을 조정한다
+- bullmq 6 API: `WorkerOptions.limiter`, `Queue.rateLimit(ms)`(Worker.rateLimit 금지), `Worker.RateLimitError()`, `DelayedError`(`bullmq` export), `Job.moveToDelayed(ts, token)`, `WorkerHost.process(job, token?)`
+
+### 계획 단계 결정 (설계 보충)
+- **REVIEW 단계는 Task 1에서 "건너뛰기 전용" 처리기와 함께 들어간다.** 단계만 추가하고 처리기가 없으면 모든 잡이 REVIEW에서 멈춰 기존 e2e가 전부 깨진다. Task 1의 `ReviewProcessor.run`은 항상 `{ kind: 'completed', output: { skipped: true } }`를 돌려주고, `reviewRequired`가 true일 때의 `waiting_review` 분기는 Task 3이 채운다.
+- **429 되감기(`releaseClaim`)는 해당 `step_attempts` 행을 삭제한다.** 시도가 실행되지 않았으므로 이력에 남기지 않고 `attempt`도 1 줄인다. 429 시뮬레이션은 `attemptsTotal`을 쓸 수 없어 스텁 모듈의 메모리 카운터(`Map<'${jobId}:${step}', number>`)로 한다.
+- **테넌트 게이트는 claim 전에 둔다** — RDB를 건드리지 않고 `DelayedError`로 BullMQ에 되돌리므로 attempts·`step_attempts` 모두 무변. 카운트 쿼리는 `video_job_steps JOIN video_jobs WHERE tenant_id = ? AND job_id <> ? AND status = 'RUNNING'`.
+- **알람 호출은 `StepStateMachine` 안에서 `$transaction`이 resolve된 다음 줄에서** `void this.alerts.deadLetter(evt).catch(log)`로 한다(`fail`·`requeueOrDeadLetter`·`applyCallback(failed)` 3곳). 생성자 주입 `@Inject(ALERT_SINK)`; `AlertsModule`은 `@Global()`.
+- **잡 상태 `WAITING_REVIEW` 추가**(`JobStatus`). `deriveJobStatus`: DEAD_LETTER > CANCELLED > COMPLETED > WAITING_REVIEW(단계 하나라도) > RUNNING > QUEUED.
+- **`JobView`에 `tenantId`·`reviewRequired`·`costCents`(시도 비용 합)를 추가**하고 `StepView`는 그대로.
+
+### Review Focus
+- 테넌트 상한에 걸린 잡이 `DelayedError` 뒤 다시 돌아왔을 때 다른 테넌트 잡이 모두 끝났으면 즉시 claim돼야 한다(지연이 영구 루프가 아닌지) — Task 2 e2e
+- 429 되감기 뒤 같은 워커가 pause 중에 같은 잡을 다시 집지 않아야 한다(`Queue.rateLimit`이 큐 전체에 적용) — Task 2 e2e(`getRateLimitTtl`)
+- `reviewRequired=true` 잡을 WAITING_REVIEW 상태에서 `POST /jobs/:id/cancel`하면 REVIEW·후속 단계가 CANCELLED가 되고 approve가 409여야 한다 — Task 3 e2e
+- 알람 sink가 throw해도 DEAD_LETTER 전이 결과(반환값)는 바뀌지 않아야 한다 — Task 4 단위
+- `review_decisions`의 `plan`이 큰 JSON이어도 PLAN output 교체와 같은 트랜잭션이어야 한다(approve 중 enqueue는 커밋 뒤) — Task 3 단위(호출 순서)
+
+---
+
+## 태스크
+
+### Task 1: schema-step-order-and-config
+
+**파일:**
+- 수정: `prisma/schema.prisma`, `prisma/migrations/0_init/migration.sql`(재생성), `src/config/env.ts`, `.env.example`, `src/queue/queue.constants.ts`, `src/queue/queue.module.ts`, `src/queue/worker-options.ts`, `src/pipeline/step-order.ts`, `src/pipeline/transitions.ts`, `src/pipeline/step-dispatcher.ts`, `src/pipeline/step-state-machine.ts`(`createJob` 입력·6단계), `src/jobs/job-status.ts`, `src/jobs/jobs.schemas.ts`(`tenantId`·`reviewRequired`), `src/jobs/jobs.service.ts`(submit 매핑), `src/jobs/job-view.ts`(`tenantId`·`reviewRequired`), `src/pipeline/pipeline.module.ts`(ReviewProcessor 등록), `src/providers/simulation.ts`(`review` 키), `test/helpers/db.ts`(큐 7개 obliterate·타이밍 2키), 기존 spec·e2e의 단계 수 단언
+- 생성: `src/pipeline/processors/review.processor.ts`
+- 테스트: 기존 `step-order.spec`·`transitions.spec`·`job-status.spec`·`worker-options.spec`·`env.spec` 갱신, `test/pipeline-happy-path.e2e-spec.ts` 6단계 단언
+
+**인터페이스:**
+- 생산: Prisma — `VideoJob.tenantId: String @default("default") @db.VarChar(64)` + `@@index([tenantId, status])`, `VideoJob.reviewRequired: Boolean @default(false)`, `StepName.REVIEW`, `StepStatus.WAITING_REVIEW`, `JobStatus.WAITING_REVIEW`, `AttemptOutcome.RATE_LIMITED`, `StepAttempt.costCents: Int @default(0) @map("cost_cents")`, 모델 `ReviewDecision`(`id uuid, jobId FK cascade, decision ReviewDecisionKind(APPROVED/REJECTED), plan Json?, previousPlan Json?, note VarChar(512)?, createdAt`; `@@index([jobId])`, `@@map("review_decisions")`)
+- 생산: `AppConfig`에 전역 제약의 새 키 전부(`ALERT_WEBHOOK_URL: z.string().url().optional()` — 빈 문자열은 `undefined`로 전처리)
+- 생산: `QUEUE_NAMES.REVIEW`, `STEP_QUEUES` 6개, `STEP_ORDER` 6개, `queueNameOf(REVIEW)`
+- 생산: `isTransitionAllowed` 추가 쌍 `RUNNING→WAITING_REVIEW`, `WAITING_REVIEW→COMPLETED`, `WAITING_REVIEW→CANCELLED`; `NON_TERMINAL_STEP_STATUSES`에 `WAITING_REVIEW`
+- 생산: `deriveJobStatus` — WAITING_REVIEW 규칙(위치: COMPLETED 다음, RUNNING 앞)
+- 생산: `workerOptionsFor` 반환에 `limiter: { max, duration }` 추가
+- 생산: `CreateJobInput`에 `tenantId: string`, `reviewRequired: boolean`; `createJob`이 6단계 생성(REVIEW `maxAttempts = ATTEMPTS_REVIEW`)
+- 생산: `createJobSchema`에 `tenantId: z.string().min(1).max(64).default('default')`, `reviewRequired: z.boolean().default(false)`; `simulateSchema`에 `review?: 'transient'|'permanent'|'hang'`
+- 생산: `ReviewProcessor`(`@Processor(QUEUE_NAMES.REVIEW, workerOptionsFor(StepName.REVIEW, …))`, `run` → `applySimulation` 뒤 `{ kind: 'completed', output: { skipped: true } }`)
+- 생산: `JobView.tenantId`, `JobView.reviewRequired`
+
+- [ ] **Step 1: 실패하는 테스트 작성** — `step-order.spec`: `STEP_ORDER.length === 6`, `nextStep(PLAN) === REVIEW`, `nextStep(REVIEW) === RENDER`; `transitions.spec`: 신규 3쌍 true, `WAITING_REVIEW→RUNNING` false; `job-status.spec`: WAITING_REVIEW 단계 하나 → 잡 WAITING_REVIEW, DEAD_LETTER가 우선; `worker-options.spec`: `limiter.max === cfg.RATE_LIMIT_<STEP>_MAX`; `env.spec`: 새 키 기본값·`ALERT_WEBHOOK_URL=''` → undefined; happy path e2e: 단계 6개 COMPLETED, REVIEW output `{ skipped: true }`, `JobView.tenantId === 'default'`
+- [ ] **Step 2: 실행** — `npm test`, 기대: FAIL
+- [ ] **Step 3: 구현** — 스키마 → `db:generate && db:migrate:diff && db:push` → 상수·설정·전이·파생·처리기·DTO·뷰. `createJob`의 REVIEW는 다른 단계와 같은 PENDING으로 만든다
+- [ ] **Step 4: 통과 확인** — `npm run lint && npm run build && npm test && npm run test:e2e`, 기대: 전부 PASS(기존 e2e의 단계 수 단언은 6으로 갱신)
+- [ ] **Step 5: 커밋**
+
+### Task 2: rate-limit-and-tenant-gate
+
+**파일:**
+- 수정: `src/pipeline/step-processor.base.ts`, `src/pipeline/step-state-machine.ts`(`releaseClaim`, `countActiveForTenant`), `src/providers/simulation.ts`(`rate_limited`·`slowMs`), `src/jobs/jobs.schemas.ts`(`simulate.rateLimitedTimes`, `simulate.slowMs`, 단계 값에 `'rate_limited'`), `src/providers/stubs/*.stub.ts`(변경 없음 — 시뮬레이션은 `applySimulation`에서)
+- 테스트: `src/pipeline/step-processor.base.spec.ts`, `test/step-state-machine.e2e-spec.ts`, `test/rate-limit.e2e-spec.ts`, `test/tenant-fairness.e2e-spec.ts`
+
+**인터페이스:**
+- 소비: Task 1 `AppConfig.TENANT_*`·`RATE_LIMIT_PAUSE_MS`, `AttemptOutcome.RATE_LIMITED`(사용하지 않음 — 행 삭제 결정; enum은 지표 호환용으로 남김)
+- 생산: `StepStateMachine.releaseClaim(stepId, owner: StepOwner): Promise<boolean>` — 트랜잭션: `UPDATE … SET status='QUEUED', attempt = attempt - 1, claimed_by=NULL, claimed_until=NULL, available_at=NOW(3), updated_at=NOW(3) WHERE <ownedBy>`; affected 1이면 `DELETE FROM step_attempts WHERE step_id=? AND epoch=? AND attempt=?` + `syncJob`; 반환 affected>0
+- 생산: `StepStateMachine.countActiveForTenant(tenantId: string, excludeJobId: string): Promise<number>` — `$queryRaw COUNT(*)` of `video_job_steps s JOIN video_jobs j … WHERE j.tenant_id=? AND j.id<>? AND s.status='RUNNING'`
+- 생산: `StepProcessorBase.process(job, token?)`·`processStep(job: StepJob, token?: string)` — 흐름 변경: 행 조회 뒤 `claim` **전**에 `countActiveForTenant(row.job.tenantId, row.jobId) >= TENANT_MAX_ACTIVE`면 `await job.moveToDelayed(Date.now() + TENANT_DEFER_MS, token); throw new DelayedError()`(`StepJob`에 `moveToDelayed` 포함 — `Pick<Job, 'name'|'data'|'opts'|'moveToDelayed'>`); `handleFailure` 맨 앞에 `isRateLimited(error)`(`status`/`statusCode` === 429)면 `await releaseClaim(stepId, owner)` → `await dispatcher.queueOf(stepName).rateLimit(RATE_LIMIT_PAUSE_MS)` → `throw Worker.RateLimitError()`
+- 생산: `applySimulation` 확장 — `mode === 'rate_limited'`: 메모리 카운터 `rateLimitHits.get(key) < simulate.rateLimitedTimes`면 증가 후 `Object.assign(new Error('simulated 429'), { status: 429 })` throw; `simulate.slowMs`가 있으면 모드 처리 전 `await setTimeout(slowMs, undefined, { signal })`(`node:timers/promises`)
+- 생산: `simulateSchema` — 단계 값 enum에 `'rate_limited'`, `rateLimitedTimes: int ≥1 기본 1`, `slowMs: int ≥0 optional`
+
+- [ ] **Step 1: 실패하는 테스트 작성** — `step-processor.base.spec`: ① 테넌트 카운트가 상한 이상이면 `moveToDelayed(ts, token)` 호출·`DelayedError` throw·`claim` 미호출 ② 429 오류면 `releaseClaim` → `queueOf().rateLimit(300)` 순서 호출, `fail` 미호출, throw된 오류 `name === 'RateLimitError'` ③ `releaseClaim` false면 rateLimit·throw는 그대로. `step-state-machine.e2e-spec`: `claim` 뒤 `releaseClaim` → status QUEUED·attempt 0·`step_attempts` 0행·잡 QUEUED; `countActiveForTenant`가 다른 잡 RUNNING만 센다. `rate-limit.e2e-spec`(`APP_ROLE=all`, `RATE_LIMIT_PAUSE_MS=300`): `simulate: { render: 'rate_limited', renderCallback: 'auto' }` → 잡 COMPLETED, RENDER `attempt === 1`, RENDER `step_attempts` 1행(COMPLETED), 처리 중 `queue.getRateLimitTtl() > 0`를 한 번 관측(`waitFor`). `tenant-fairness.e2e-spec`(`TENANT_MAX_ACTIVE=1`, `TENANT_DEFER_MS=100`, `CONCURRENCY_ANALYZE=4`): 테넌트 A 잡 3개(`simulate.slowMs=400`) + 테넌트 B 잡 1개(`slowMs=0`) 동시 접수 → 4개 모두 COMPLETED, B의 `completedAt` < A 중 최소 2개의 `completedAt`, A 단계들의 `step_attempts`는 각 1행(attempt 미소모)
+- [ ] **Step 2: 실행** — `npm test -- step-processor.base && npm run test:e2e -- test/rate-limit test/tenant-fairness`, 기대: FAIL
+- [ ] **Step 3: 구현** — 위 시그니처대로. `DelayedError`·`Worker`는 `bullmq`에서 import
+- [ ] **Step 4: 통과 확인** — `npm run lint && npm run build && npm test && npm run test:e2e`, 기대: PASS
+- [ ] **Step 5: 커밋**
+
+### Task 3: hitl-review
+
+**파일:**
+- 수정: `src/pipeline/step-processor.base.ts`(`StepOutcome` `waiting_review`, settle 분기), `src/pipeline/processors/review.processor.ts`(`reviewRequired` 분기), `src/pipeline/step-state-machine.ts`(`markWaitingReview`, `approveReview`, `rejectReview`), `src/jobs/jobs.service.ts`(`review`), `src/jobs/jobs.controller.ts`(`POST /jobs/:id/review`), `src/jobs/jobs.schemas.ts`(`reviewDecisionSchema`), `src/jobs/job-view.ts`(없음)
+- 테스트: `src/pipeline/step-processor.base.spec.ts`, `src/pipeline/processors/review.processor.spec.ts`(신규), `src/jobs/jobs.service.spec.ts`, `test/review.e2e-spec.ts`
+
+**인터페이스:**
+- 소비: Task 1 `StepStatus.WAITING_REVIEW`·`JobStatus.WAITING_REVIEW`·`ReviewDecision` 모델, Task 2 베이스 흐름
+- 생산: `StepOutcome` 변형 `{ kind: 'waiting_review' }`; 베이스 `settle`은 `markWaitingReview(stepId, owner)` 호출(false면 경고)
+- 생산: `StepStateMachine.markWaitingReview(stepId, owner): Promise<boolean>` — `SET status='WAITING_REVIEW', claimed_by=NULL, claimed_until=NULL, updated_at=NOW(3) WHERE <ownedBy>`, attempt outcome은 미기록(WAITING_CALLBACK과 동일), `syncJob`
+- 생산: `StepStateMachine.approveReview(jobId, input: { plan: Prisma.InputJsonValue | null; note: string | null }): Promise<AdvanceResult | 'not_waiting' | null>` — 트랜잭션: REVIEW 단계 조회(없으면 null) → `WAITING_REVIEW`가 아니면 `'not_waiting'` → `plan`이 있으면 PLAN 단계 현재 output을 `previousPlan`으로 `review_decisions` 생성 후 PLAN `output` 교체 → REVIEW `WAITING_REVIEW→COMPLETED` CAS(`output = { approved: true, planRevised: boolean }`) → `finishAttempt(COMPLETED)` → `advance`(RENDER QUEUED) 반환
+- 생산: `StepStateMachine.rejectReview(jobId, note: string | null): Promise<boolean | 'not_waiting' | null>` — `review_decisions(REJECTED)` + `cancelRemaining(jobId)`
+- 생산: `JobsService.review(id, body: ReviewDecisionDto): Promise<JobView | 'not_waiting' | null>` — approve면 `approveReview` 뒤 **커밋 밖** `enqueueStep(next)`; `GET /jobs?status=WAITING_REVIEW` 는 Task 1의 잡 상태 파생으로 자동 지원
+- 생산: `reviewDecisionSchema = z.object({ decision: z.enum(['approve','reject']), plan: z.record(z.string(), z.json()).optional(), note: z.string().max(512).optional() })`; 라우트 `POST /jobs/:id/review` 200 `JobView` / 409 `not_waiting` / 404
+
+- [ ] **Step 1: 실패하는 테스트 작성** — `review.processor.spec`: `reviewRequired=false` → completed skipped, true → `waiting_review`. `step-processor.base.spec`: `waiting_review` → `markWaitingReview` 호출, `complete` 미호출. `jobs.service.spec`: approve 시 `enqueueStep`이 `approveReview` resolve 뒤 호출. `review.e2e-spec`(`APP_ROLE=all`): ① `reviewRequired: true, simulate: { renderCallback: 'auto' }` → `waitFor(잡 WAITING_REVIEW)`, REVIEW `WAITING_REVIEW`·`claimedBy null`, `GET /jobs?status=WAITING_REVIEW` 1건 → `POST /jobs/:id/review { decision: 'approve', plan: { scenes: 7 } }` 200 → `review_decisions` 1행(APPROVED, `plan.scenes 7`, `previousPlan.scenes 3`) → PLAN output `{ scenes: 7 }` → 잡 COMPLETED(6단계) ② reject → 잡 CANCELLED, REVIEW·RENDER·PUBLISH·NOTIFY CANCELLED, `review_decisions` REJECTED ③ WAITING_REVIEW 아닌 잡(COMPLETED)에 review → 409 ④ WAITING_REVIEW 중 cancel → CANCELLED, 그 뒤 approve 409
+- [ ] **Step 2: 실행** — `npm run test:e2e -- test/review`, 기대: FAIL
+- [ ] **Step 3: 구현** — 위 시그니처대로
+- [ ] **Step 4: 통과 확인** — `npm run lint && npm run build && npm test && npm run test:e2e`, 기대: PASS
+- [ ] **Step 5: 커밋**
+
+### Task 4: alerts-and-correlation
+
+**파일:**
+- 생성: `src/alerts/alerts.module.ts`, `src/alerts/alert.types.ts`, `src/alerts/webhook-alert.sink.ts`, `src/alerts/log-alert.sink.ts`
+- 수정: `src/pipeline/step-state-machine.ts`(알람 호출 3곳), `src/pipeline/step-processor.base.ts`(로그 접두·BullMQ data `jobId`), `src/pipeline/step-dispatcher.ts`(data `{ stepId, jobId }`), `src/callbacks/callbacks.service.ts`·`src/maintenance/maintenance.service.ts`(로그 접두), `src/providers/interfaces.ts`(입력 `correlationId`), `src/providers/stubs/*.ts`, `src/pipeline/processors/*.ts`(correlationId 전달), `src/pipeline/processors/render.processor.ts`(결정적 requestId), `src/providers/stubs/render-provider.stub.ts`(같은 id 멱등), `src/jobs/jobs.controller.ts`(`X-Correlation-Id`), `src/app.module.ts`(AlertsModule)
+- 테스트: `src/alerts/webhook-alert.sink.spec.ts`, `src/pipeline/step-state-machine.alerts.spec.ts`(또는 e2e에서 메모리 sink 주입), `src/pipeline/processors/render.processor.spec.ts`, `test/alerts.e2e-spec.ts`, `test/jobs-api.e2e-spec.ts`(헤더)
+
+**인터페이스:**
+- 생산: `ALERT_SINK = Symbol('ALERT_SINK')`, `interface AlertSink { deadLetter(event: DeadLetterAlert): Promise<void> }`, `type DeadLetterAlert = { jobId; tenantId; stepId; stepName: StepName; epoch; attempt; failureClass: FailureClass; error: string; at: Date }`
+- 생산: `WebhookAlertSink(url)` — `fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) })`, `text = "[DEAD_LETTER] job=<id> tenant=<t> step=<name>#<epoch>/<attempt> <class>: <error>"`, 비2xx·예외는 `Logger.error`; `LogAlertSink` — `Logger.warn(text)`. `AlertsModule`(`@Global()`): `ALERT_WEBHOOK_URL` 있으면 Webhook, 없으면 Log(`useFactory`, `ConfigService` inject)
+- 생산: `StepStateMachine` 생성자에 `@Inject(ALERT_SINK) alerts: AlertSink`; `fail`(dead_letter)·`requeueOrDeadLetter`(dead_letter)·`applyCallback(failed)` 각각 트랜잭션 결과를 받은 **다음** `this.notifyDeadLetter(step, failureClass, error)`(private; `void alerts.deadLetter(evt).catch(e => logger.error(...))`). 트랜잭션 안에서 호출 금지
+- 생산: `StepJobData = { stepId: string; jobId: string }`(dispatcher `enqueueStep`이 `jobId`를 받도록 `StepRef`에 `jobId` 추가 — `NextStep`에도 `jobId` 포함)
+- 생산: 공급자 입력 타입 전부에 `correlationId: string`; 스텁 로그에 포함
+- 생산: `RenderProcessor.run`의 `requestId = `${ctx.step.id}_${ctx.step.epoch}``; `StubRenderProvider.submit`은 같은 requestId를 두 번 받으면 콜백을 다시 예약하지 않는다(`statuses.has(requestId)` 검사)
+- 생산: `JobsController` `POST /jobs`·`GET /jobs/:id` 응답 헤더 `X-Correlation-Id: <jobId>`
+- 생산: 로그 접두 헬퍼 `jobTag(ctx: { jobId; stepName?; epoch?; attempt? }): string` → `[job=… step=…#e/a]` (`src/pipeline/log-tag.ts`), 베이스·콜백·maintenance 로그에 적용
+
+- [ ] **Step 1: 실패하는 테스트 작성** — `webhook-alert.sink.spec`: `fetch`를 `vi.fn()`으로 바꿔 URL·body `text` 포함 단언, 500 응답에도 reject 안 함. 상태 머신 알람: e2e `alerts.e2e-spec`(`createTestApp(overrides, [{ provide: ALERT_SINK, useValue: memorySink }])` — Nest `overrideProvider`가 더 확실하면 `createTestApp`에 `overrides` 인자 추가): `plan: 'permanent'` → `memorySink.events.length === 1`, `stepName 'PLAN'`, `failureClass 'PERMANENT'`; `analyze: 'transient', transientFailures: 10` → 소진 DLQ 1회; retry 뒤 다시 DLQ → 2회(누적); sink가 reject해도 잡 DEAD_LETTER. `render.processor.spec`: requestId가 `${step.id}_${step.epoch}`. `jobs-api.e2e-spec`: `X-Correlation-Id` 헤더 == jobId
+- [ ] **Step 2: 실행** — `npm test -- alerts render.processor && npm run test:e2e -- test/alerts`, 기대: FAIL
+- [ ] **Step 3: 구현** — 위 시그니처대로
+- [ ] **Step 4: 통과 확인** — `npm run lint && npm run build && npm test && npm run test:e2e`, 기대: PASS
+- [ ] **Step 5: 커밋**
+
+### Task 5: metrics-and-cost
+
+**파일:**
+- 생성: `src/maintenance/metrics.controller.ts`, `src/maintenance/metrics.service.ts`
+- 수정: `src/pipeline/step-processor.base.ts`(`StepOutcome.completed.costCents?`), `src/pipeline/step-state-machine.ts`(`complete(…, output, costCents = 0)` → `finishAttempt`에 `cost_cents`), `src/pipeline/processors/*.ts`(스텁 비용 상수 반환), `src/jobs/job-view.ts`(`costCents` 합), `src/maintenance/maintenance.module.ts`
+- 테스트: `src/maintenance/metrics.service.spec.ts`, `test/metrics.e2e-spec.ts`
+
+**인터페이스:**
+- 생산: `StepOutcome` completed 변형에 `costCents?: number`; 비용 상수 `STEP_COST_CENTS: Record<StepName, number>` = ANALYZE 5·PLAN 1·REVIEW 0·RENDER 20·PUBLISH 2·NOTIFY 0 (`src/providers/costs.ts`); 처리기는 `output`과 함께 `costCents: STEP_COST_CENTS[name]`; RENDER는 `applyCallback(succeeded)`가 `cost_cents = STEP_COST_CENTS.RENDER`를 기록
+- 생산: `StepStateMachine.complete(stepId, owner, output, costCents = 0)`; `finishAttempt(tx, step, outcome, error, costCents = 0)`
+- 생산: `MetricsService.steps(): Promise<StepMetrics>` — `StepMetrics = { steps: Record<StepName, { attempts; completed; failed: { TRANSIENT; HANG; PERMANENT }; failureRate: number | null; avgDurationMs: number | null; costCents: number }>; jobs: { total; byStatus: Record<JobStatus, number>; costCents: number } }`; raw SQL: `SELECT s.name, a.outcome, COUNT(*), AVG(TIMESTAMPDIFF(MICROSECOND, a.started_at, a.finished_at)) DIV 1000, SUM(a.cost_cents) FROM step_attempts a JOIN video_job_steps s … GROUP BY s.name, a.outcome` + `SELECT status, COUNT(*) FROM video_jobs GROUP BY status`. `failureRate = failed합 / attempts`(attempts 0이면 null)
+- 생산: `GET /metrics/steps` 200 `StepMetrics`; `JobView.costCents`(그 잡 시도 비용 합)
+
+- [ ] **Step 1: 실패하는 테스트 작성** — `metrics.service.spec`(prisma `$queryRaw` 모킹): 집계 변환(outcome별 → failed 분해, failureRate, bigint → number, 빈 결과 → 0/null). `metrics.e2e-spec`: happy path 1건 + `plan: 'permanent'` 1건 뒤 `GET /metrics/steps` → `steps.PLAN.attempts === 2`, `failed.PERMANENT === 1`, `failureRate === 0.5`, `steps.RENDER.costCents === 20`, `jobs.byStatus.COMPLETED === 1`·`DEAD_LETTER === 1`, `jobs.costCents === 완료 잡 28 + DLQ 잡 5`; `GET /jobs/:id` `costCents === 28`
+- [ ] **Step 2: 실행** — `npm run test:e2e -- test/metrics`, 기대: FAIL
+- [ ] **Step 3: 구현** — 위 시그니처대로
+- [ ] **Step 4: 통과 확인** — `npm run lint && npm run build && npm test && npm run test:e2e`, 기대: PASS
+- [ ] **Step 5: 커밋**
+
+### Task 6: readme-and-final-gates
+
+**파일:**
+- 수정: `README.md`, `.env.example`(검토)
+
+- [ ] **Step 1: README 갱신 목록** — 2절 다이어그램(REVIEW 단계·limiter·알람·테넌트 게이트), 4절 상태 머신(WAITING_REVIEW 전이 3쌍, 잡 상태 WAITING_REVIEW), 5절 공통 흐름(테넌트 게이트·429 분기 삽입 위치), 6절 분담표(BullMQ: limiter·rateLimit·DelayedError / 앱: 429 되감기·테넌트 공정성·HITL·알람·비용), 7절(429·테넌트 지연·RATE_LIMITED 의미), 10절 API(`tenantId`·`reviewRequired`·`simulate` 확장·`POST /jobs/:id/review`·`GET /metrics/steps`·`X-Correlation-Id`), 11절 env, 13절 비교표에 Rate Limit·공정성·HITL·알람 행 추가, 14절 함정(DelayedError token 필수·Worker.rateLimit deprecated·테넌트 카운트 비원자·429 되감기와 attemptsTotal), **15절 신설** 「Durable Workflow(Temporal/Step Functions)로 넘어갈 때」 — 현 구조로 충분한 조건 / 넘어가는 신호(단계 간 분기·수 일 대기·보상 트랜잭션·서비스 간 사가) / 넘어가도 남는 것(멱등 키·외부 부작용 멱등·DLQ 운영 API)
+- [ ] **Step 2: 최종 게이트** — `npm run lint && npm run build && npm test && npm run test:e2e` 전부 PASS + `PORT=3297 node dist/main` 스모크: 접수(`reviewRequired: true`) → WAITING_REVIEW → approve → COMPLETED, `GET /metrics/steps`
+- [ ] **Step 3: DoD 대조 표** — intent DoD 8항목 ↔ 증명 테스트를 보고에 포함(통합본 `## 완료 증거`는 메인 세션이 쓴다)
+- [ ] **Step 4: 커밋**
+
+=== 이슈 트래커 태스크-이슈 매핑 ===
+project: (사용 안 함)
+parentIssue: (사용 안 함)
+taskIssues: (사용 안 함)
+
+- Artifact 리뷰: md
+
 ## 결정 기록
 
 - 2026-12-01 intent 수락, 테넌트 식별 = 본문 `tenantId`, HITL = PLAN 뒤 REVIEW 단계 + `reviewRequired`, in-place 브랜치 (사용자 선택); 알람 = `ALERT_WEBHOOK_URL`/로그 (에이전트 기본값)
