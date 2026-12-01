@@ -8,6 +8,7 @@ import {
 import { JobStatus } from '../generated/prisma/enums.js';
 import { StepDispatcher } from '../pipeline/step-dispatcher.js';
 import { StepStateMachine } from '../pipeline/step-state-machine.js';
+import { isUniqueViolation } from '../prisma/prisma-errors.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { JobView, toJobView } from './job-view.js';
 import { CreateJobDto } from './jobs.schemas.js';
@@ -20,14 +21,6 @@ type JobWithSteps = VideoJob & { steps: VideoJobStep[] };
 const STEPS_BY_SEQ = {
   steps: { orderBy: { seq: 'asc' } },
 } satisfies Prisma.VideoJobInclude;
-const UNIQUE_VIOLATION = 'P2002';
-
-function isUniqueViolation(error: unknown): boolean {
-  return (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === UNIQUE_VIOLATION
-  );
-}
 
 @Injectable()
 export class JobsService {

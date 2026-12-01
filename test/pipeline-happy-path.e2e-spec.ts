@@ -61,20 +61,21 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
     expect(app.get(notify.NotifyProcessor).worker.opts.concurrency).toBe(4);
   });
 
-  it('runs ANALYZE -> PLAN -> RENDER and parks RENDER in WAITING_CALLBACK with an external request id (5-step COMPLETED is asserted in Task 7 once the callback sink is bound)', async () => {
+  it('runs all five steps to COMPLETED through the auto render callback', async () => {
     const res = await post('happy-1', {
       ...body,
       simulate: { renderCallback: 'auto' },
     }).expect(202);
     const jobId: string = res.body.jobId;
 
-    const render = await waitFor(async () => {
-      const step = await stepByName(jobId, StepName.RENDER);
-      return step.status === 'WAITING_CALLBACK' ? step : null;
+    const job = await waitFor(async () => {
+      const row = await prisma.videoJob.findUniqueOrThrow({
+        where: { id: jobId },
+      });
+      return row.status === 'COMPLETED' ? row : null;
     }, 10_000);
-
-    expect(render.externalRequestId).toEqual(expect.any(String));
-    expect(render.attempt).toBe(1);
+    expect(job.currentStep).toBeNull();
+    expect(job.completedAt).not.toBeNull();
 
     const steps = await prisma.videoJobStep.findMany({
       where: { jobId },
@@ -83,47 +84,46 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
     expect(steps.map((s) => [s.name, s.status, s.attempt])).toEqual([
       ['ANALYZE', 'COMPLETED', 1],
       ['PLAN', 'COMPLETED', 1],
-      ['RENDER', 'WAITING_CALLBACK', 1],
-      ['PUBLISH', 'PENDING', 0],
-      ['NOTIFY', 'PENDING', 0],
+      ['RENDER', 'COMPLETED', 1],
+      ['PUBLISH', 'COMPLETED', 1],
+      ['NOTIFY', 'COMPLETED', 1],
     ]);
     expect(steps[0].output).toEqual({
       transcript: 'stub transcript of My video',
       summary: 'stub summary',
     });
     expect(steps[1].output).toEqual({ scenes: expect.any(Number) });
+    const render = steps[2];
+    expect(render.externalRequestId).toEqual(expect.any(String));
+    expect(render.output).toEqual({
+      outputUrl: `https://render.stub/${render.externalRequestId}.mp4`,
+    });
     expect(steps.every((s) => s.failureClass === null)).toBe(true);
+    expect(steps.every((s) => s.finishedAt !== null)).toBe(true);
 
     const attempts = await prisma.stepAttempt.findMany({
       where: { step: { jobId } },
       orderBy: { startedAt: 'asc' },
     });
-    expect(attempts.map((a) => a.outcome)).toEqual([
-      'COMPLETED',
-      'COMPLETED',
-      null,
-    ]);
+    expect(attempts).toHaveLength(5);
+    expect(attempts.every((a) => a.outcome === 'COMPLETED')).toBe(true);
     expect(attempts.every((a) => a.finishedAt !== null)).toBe(true);
     expect(new Set(attempts.map((a) => a.workerId)).size).toBe(1);
 
-    const job = await prisma.videoJob.findUniqueOrThrow({
-      where: { id: jobId },
-    });
-    expect(job.status).toBe('RUNNING');
-    expect(job.currentStep).toBe('RENDER');
-    expect(job.completedAt).toBeNull();
-    await expect(prisma.platformPost.count()).resolves.toBe(0);
+    await expect(prisma.platformPost.count({ where: { jobId } })).resolves.toBe(
+      1,
+    );
+    const events = await prisma.callbackEvent.findMany();
+    expect(events).toHaveLength(1);
+    expect(events[0].providerRequestId).toBe(render.externalRequestId);
+    expect(events[0].appliedAt).not.toBeNull();
 
     const renderJob = await queue(QUEUE_NAMES.RENDER).getJob(`${render.id}_1`);
     await expect(renderJob?.isCompleted()).resolves.toBe(true);
-    await expect(
-      queue(QUEUE_NAMES.PUBLISH).getJobCountByTypes(
-        'waiting',
-        'prioritized',
-        'active',
-        'delayed',
-      ),
-    ).resolves.toBe(0);
+    const applyJob = await queue(QUEUE_NAMES.RENDER).getJob(
+      `cb_${render.externalRequestId}`,
+    );
+    await expect(applyJob?.isCompleted()).resolves.toBe(true);
   });
 
   it('does not run a job that was cancelled before its step job was picked up', async () => {

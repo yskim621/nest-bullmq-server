@@ -1,4 +1,5 @@
 import { DynamicModule, Module } from '@nestjs/common';
+import { CallbacksModule } from '../callbacks/callbacks.module.js';
 import { ProvidersModule } from '../providers/providers.module.js';
 import { QueueModule } from '../queue/queue.module.js';
 import { AnalyzeProcessor } from './processors/analyze.processor.js';
@@ -22,7 +23,7 @@ export class PipelineModule {
     return {
       module: PipelineModule,
       global: true,
-      imports: [QueueModule, ProvidersModule],
+      imports: [QueueModule, ProvidersModule, CallbacksModule],
       providers: [
         StepStateMachine,
         ...(options.workers ? STEP_PROCESSORS : []),

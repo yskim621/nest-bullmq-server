@@ -66,6 +66,7 @@ describe('Pipeline retry / dead-letter (e2e, APP_ROLE=all)', () => {
     const jobId = await submit('retry-1', {
       analyze: 'transient',
       transientFailures: 2,
+      renderCallback: 'never',
     });
 
     const analyze = await waitFor(async () => {

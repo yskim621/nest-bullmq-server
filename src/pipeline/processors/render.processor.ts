@@ -2,6 +2,7 @@ import { Processor } from '@nestjs/bullmq';
 import { Inject } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Job, UnrecoverableError } from 'bullmq';
+import { CallbackService } from '../../callbacks/callbacks.service.js';
 import { AppConfig, loadConfig } from '../../config/env.js';
 import { StepName } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
@@ -10,6 +11,7 @@ import type { RenderProvider } from '../../providers/interfaces.js';
 import { applySimulation } from '../../providers/simulation.js';
 import { JOB_NAMES, QUEUE_NAMES } from '../../queue/queue.constants.js';
 import { workerOptionsFor } from '../../queue/worker-options.js';
+import { TransientError } from '../errors.js';
 import { StepDispatcher } from '../step-dispatcher.js';
 import {
   StepContext,
@@ -18,6 +20,13 @@ import {
   StepProcessorBase,
 } from '../step-processor.base.js';
 import { StepStateMachine } from '../step-state-machine.js';
+
+export type ApplyCallbackJobData = { providerRequestId: string };
+
+export type RenderJob = Pick<
+  Job<StepJobData | ApplyCallbackJobData>,
+  'name' | 'data' | 'opts'
+>;
 
 @Processor(
   QUEUE_NAMES.RENDER,
@@ -32,15 +41,29 @@ export class RenderProcessor extends StepProcessorBase {
     dispatcher: StepDispatcher,
     config: ConfigService<AppConfig, true>,
     @Inject(RENDER_PROVIDER) private readonly renderer: RenderProvider,
+    private readonly callbacks: CallbackService,
   ) {
     super(prisma, stateMachine, dispatcher, config);
   }
 
-  override async process(job: Job<StepJobData>): Promise<void> {
-    if (job.name === JOB_NAMES.APPLY_CALLBACK) {
-      throw new UnrecoverableError('apply-callback not implemented');
+  override async process(job: RenderJob): Promise<void> {
+    const { name, data, opts } = job;
+    if (name === JOB_NAMES.APPLY_CALLBACK) {
+      if (!('providerRequestId' in data)) {
+        throw new UnrecoverableError(
+          `apply-callback job ${opts.jobId} has no providerRequestId`,
+        );
+      }
+      const result = await this.callbacks.apply(data.providerRequestId);
+      if (result === 'retry') {
+        throw new TransientError('callback target not ready');
+      }
+      return;
     }
-    return super.process(job);
+    if (!('stepId' in data)) {
+      throw new UnrecoverableError(`step job ${opts.jobId} has no stepId`);
+    }
+    return this.processStep({ name, data, opts });
   }
 
   async run(ctx: StepContext): Promise<StepOutcome> {
