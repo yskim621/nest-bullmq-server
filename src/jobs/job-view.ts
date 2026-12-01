@@ -39,7 +39,19 @@ export type JobView = {
   attempts: { total: number; lastOutcome: AttemptOutcome | null };
 };
 
-function toStepView(step: VideoJobStep): StepView {
+export type DeadLetterView = {
+  stepId: string;
+  jobId: string;
+  stepName: StepName;
+  attempt: number;
+  epoch: number;
+  failureClass: FailureClass | null;
+  lastError: string | null;
+  title: string;
+  updatedAt: Date;
+};
+
+export function toStepView(step: VideoJobStep): StepView {
   return {
     id: step.id,
     name: step.name,
@@ -74,5 +86,21 @@ export function toJobView(
       total: attempts.length,
       lastOutcome: attempts[0]?.outcome ?? null,
     },
+  };
+}
+
+export function toDeadLetterView(
+  step: VideoJobStep & { job: { title: string } },
+): DeadLetterView {
+  return {
+    stepId: step.id,
+    jobId: step.jobId,
+    stepName: step.name,
+    attempt: step.attempt,
+    epoch: step.epoch,
+    failureClass: step.failureClass,
+    lastError: step.lastError,
+    title: step.job.title,
+    updatedAt: step.updatedAt,
   };
 }

@@ -5,12 +5,19 @@ import {
   VideoJob,
   VideoJobStep,
 } from '../generated/prisma/client.js';
-import { JobStatus } from '../generated/prisma/enums.js';
+import { JobStatus, StepStatus } from '../generated/prisma/enums.js';
 import { StepDispatcher } from '../pipeline/step-dispatcher.js';
 import { StepStateMachine } from '../pipeline/step-state-machine.js';
 import { isUniqueViolation } from '../prisma/prisma-errors.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { JobView, toJobView } from './job-view.js';
+import {
+  DeadLetterView,
+  JobView,
+  StepView,
+  toDeadLetterView,
+  toJobView,
+  toStepView,
+} from './job-view.js';
 import { CreateJobDto } from './jobs.schemas.js';
 
 export type SubmitResult =
@@ -108,6 +115,51 @@ export class JobsService {
     const view = await this.get(id);
     if (!view) return null;
     return cancelled ? view : 'terminal';
+  }
+
+  async listDeadLetters(): Promise<DeadLetterView[]> {
+    const steps = await this.prisma.videoJobStep.findMany({
+      where: {
+        status: StepStatus.DEAD_LETTER,
+        job: { status: { not: JobStatus.CANCELLED } },
+      },
+      orderBy: { updatedAt: 'desc' },
+      include: { job: { select: { title: true } } },
+    });
+    return steps.map(toDeadLetterView);
+  }
+
+  async retryDeadLetter(
+    stepId: string,
+  ): Promise<StepView | 'not_dead_letter' | null> {
+    const step = await this.findStepJob(stepId);
+    if (!step) return null;
+    if (await this.stateMachine.isJobCancelled(step.jobId))
+      return 'not_dead_letter';
+    const next = await this.stateMachine.retryDeadLetter(stepId);
+    if (!next) return 'not_dead_letter';
+    const requeued = await this.prisma.videoJobStep.findUniqueOrThrow({
+      where: { id: stepId },
+    });
+    await this.dispatcher.enqueueStep(next, next.priority);
+    return toStepView(requeued);
+  }
+
+  async discardDeadLetter(
+    stepId: string,
+  ): Promise<JobView | 'not_dead_letter' | null> {
+    const step = await this.findStepJob(stepId);
+    if (!step) return null;
+    const discarded = await this.stateMachine.discardDeadLetter(stepId);
+    if (!discarded) return 'not_dead_letter';
+    return this.get(step.jobId);
+  }
+
+  private findStepJob(stepId: string): Promise<{ jobId: string } | null> {
+    return this.prisma.videoJobStep.findUnique({
+      where: { id: stepId },
+      select: { jobId: true },
+    });
   }
 
   private findByKey(idempotencyKey: string): Promise<JobWithSteps | null> {
