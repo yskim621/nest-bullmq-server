@@ -46,8 +46,11 @@ export class NotifyProcessor extends StepProcessorBase {
       return { kind: 'completed', output: { skipped: true } };
     }
     await this.webhook.send(
-      ctx.job.callbackUrl,
-      { jobId: ctx.job.id, status: JobStatus.COMPLETED },
+      {
+        url: ctx.job.callbackUrl,
+        payload: { jobId: ctx.job.id, status: JobStatus.COMPLETED },
+        correlationId: ctx.correlationId,
+      },
       ctx.signal,
     );
     return { kind: 'completed', output: { notified: ctx.job.callbackUrl } };

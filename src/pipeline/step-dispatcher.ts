@@ -9,6 +9,7 @@ import { buildStepJobId } from './job-id.js';
 
 export interface StepRef {
   id: string;
+  jobId: string;
   name: StepName;
   epoch: number;
 }
@@ -46,7 +47,7 @@ export class StepDispatcher {
     try {
       await this.queueOf(step.name).add(
         JOB_NAMES.STEP,
-        { stepId: step.id },
+        { stepId: step.id, jobId: step.jobId },
         {
           jobId,
           priority,

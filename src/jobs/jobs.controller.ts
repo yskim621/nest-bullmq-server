@@ -74,6 +74,7 @@ export class JobsController {
     } else {
       res.status(HttpStatus.ACCEPTED);
     }
+    res.setHeader('X-Correlation-Id', result.job.id);
     return toSubmitResponse(result.job);
   }
 
@@ -85,9 +86,13 @@ export class JobsController {
   }
 
   @Get(':id')
-  async get(@Param('id') id: string): Promise<JobView> {
+  async get(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<JobView> {
     const job = await this.jobs.get(id);
     if (!job) throw new NotFoundException(`Job ${id} not found`);
+    res.setHeader('X-Correlation-Id', job.id);
     return job;
   }
 

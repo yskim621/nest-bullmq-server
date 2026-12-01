@@ -19,6 +19,7 @@ const cfg = loadConfig({
 
 const next: NextStep = {
   id: 'step-publish',
+  jobId: 'job-1',
   name: StepName.PUBLISH,
   epoch: 1,
   priority: 4,
@@ -72,8 +73,14 @@ describe('MaintenanceService.reconcileQueued', () => {
   it('re-adds only QUEUED rows whose step job is missing from Redis and returns that count', async () => {
     const { service, prisma, queue, dispatcher } = await build();
     prisma.$queryRaw.mockResolvedValue([
-      { id: 'a', name: StepName.ANALYZE, epoch: 1, priority: 0 },
-      { id: 'b', name: StepName.PLAN, epoch: 2, priority: 3 },
+      {
+        id: 'a',
+        jobId: 'job-a',
+        name: StepName.ANALYZE,
+        epoch: 1,
+        priority: 0,
+      },
+      { id: 'b', jobId: 'job-b', name: StepName.PLAN, epoch: 2, priority: 3 },
     ]);
     queue.getJob.mockImplementation((jobId: string) =>
       Promise.resolve(jobId === 'a_1' ? { id: jobId } : undefined),
@@ -85,7 +92,12 @@ describe('MaintenanceService.reconcileQueued', () => {
     expect(queue.getJob).toHaveBeenCalledWith('b_2');
     expect(dispatcher.enqueueStep).toHaveBeenCalledTimes(1);
     expect(dispatcher.enqueueStep).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'b', name: StepName.PLAN, epoch: 2 }),
+      expect.objectContaining({
+        id: 'b',
+        jobId: 'job-b',
+        name: StepName.PLAN,
+        epoch: 2,
+      }),
       3,
     );
   });
@@ -105,9 +117,9 @@ describe('MaintenanceService.recoverStaleLeases', () => {
   it('requeues stale RUNNING rows, enqueues the new epoch and counts dead letters too', async () => {
     const { service, prisma, sm, dispatcher } = await build();
     prisma.$queryRaw.mockResolvedValue([
-      { id: 's1' },
-      { id: 's2' },
-      { id: 's3' },
+      { id: 's1', jobId: 'job-1' },
+      { id: 's2', jobId: 'job-2' },
+      { id: 's3', jobId: 'job-3' },
     ]);
     sm.requeueStale
       .mockResolvedValueOnce(next)
@@ -127,7 +139,7 @@ describe('MaintenanceService.recoverStaleLeases', () => {
 });
 
 describe('MaintenanceService.resolveCallbackTimeouts', () => {
-  const row = { id: 'step-render', externalRequestId: 'req-9' };
+  const row = { id: 'step-render', jobId: 'job-1', externalRequestId: 'req-9' };
 
   it('applies a succeeded callback with the stub output url and enqueues the next step', async () => {
     const { service, prisma, sm, renderer, dispatcher } = await build();
@@ -175,6 +187,7 @@ describe('MaintenanceService.resolveCallbackTimeouts', () => {
     renderer.getStatus.mockResolvedValue('unknown');
     const requeued: NextStep = {
       id: 'step-render',
+      jobId: 'job-1',
       name: StepName.RENDER,
       epoch: 2,
       priority: 1,

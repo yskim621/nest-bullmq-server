@@ -34,6 +34,7 @@ const event = {
 
 const next: NextStep = {
   id: 'step-publish',
+  jobId: 'job-1',
   name: StepName.PUBLISH,
   epoch: 1,
   priority: 4,

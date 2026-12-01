@@ -107,7 +107,7 @@ async function build() {
 }
 
 describe('RenderProcessor.run', () => {
-  it('returns waiting_callback with a generated requestId and defers submit to afterCommit', async () => {
+  it('returns waiting_callback with a deterministic requestId and defers submit to afterCommit', async () => {
     const { processor, findUnique, submit } = await build();
     findUnique.mockResolvedValue({ output: { scenes: 3 } });
     const signal = new AbortController().signal;
@@ -118,15 +118,14 @@ describe('RenderProcessor.run', () => {
       attemptsTotal: 3,
       simulate: null,
       signal,
+      correlationId: job.id,
     };
 
     const outcome = await processor.run(ctx);
 
     expect(outcome.kind).toBe('waiting_callback');
     if (outcome.kind !== 'waiting_callback') return;
-    expect(outcome.externalRequestId).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
-    );
+    expect(outcome.externalRequestId).toBe(`${step.id}_${step.epoch}`);
     expect(submit).not.toHaveBeenCalled();
 
     await outcome.afterCommit(signal);
@@ -137,9 +136,39 @@ describe('RenderProcessor.run', () => {
         jobId: job.id,
         plan: { scenes: 3 },
         simulate: null,
+        correlationId: job.id,
       },
       signal,
     );
+  });
+
+  it('yields the same requestId when run twice for the same step and epoch', async () => {
+    const { processor } = await build();
+    const ctx: StepContext = {
+      job,
+      step,
+      attempt: 1,
+      attemptsTotal: 1,
+      simulate: null,
+      signal: new AbortController().signal,
+      correlationId: job.id,
+    };
+
+    const first = await processor.run(ctx);
+    const second = await processor.run({
+      ...ctx,
+      attempt: 2,
+      attemptsTotal: 2,
+    });
+
+    if (
+      first.kind !== 'waiting_callback' ||
+      second.kind !== 'waiting_callback'
+    ) {
+      throw new Error('expected waiting_callback');
+    }
+    expect(second.externalRequestId).toBe(first.externalRequestId);
+    expect(first.externalRequestId).toBe('step-render_1');
   });
 });
 
@@ -182,7 +211,9 @@ describe('RenderProcessor.process apply-callback branch', () => {
     const { processor, callbacks } = await build();
 
     await expect(
-      processor.process(jobOf('apply-callback', { stepId: 'step-1' })),
+      processor.process(
+        jobOf('apply-callback', { stepId: 'step-1', jobId: 'job-1' }),
+      ),
     ).rejects.toBeInstanceOf(UnrecoverableError);
     expect(callbacks.apply).not.toHaveBeenCalled();
   });
@@ -191,7 +222,9 @@ describe('RenderProcessor.process apply-callback branch', () => {
     const { processor, callbacks, findUnique } = await build();
 
     await expect(
-      processor.process(jobOf('step', { stepId: 'step-1' }, 'step-1_1')),
+      processor.process(
+        jobOf('step', { stepId: 'step-1', jobId: 'job-1' }, 'step-1_1'),
+      ),
     ).resolves.toBeUndefined();
     expect(findUnique).toHaveBeenCalledWith({
       where: { id: 'step-1' },

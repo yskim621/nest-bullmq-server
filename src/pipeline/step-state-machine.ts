@@ -1,5 +1,7 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ALERT_SINK } from '../alerts/alert.types.js';
+import type { AlertSink, DeadLetterAlert } from '../alerts/alert.types.js';
 import { AppConfig } from '../config/env.js';
 import { Prisma, VideoJob, VideoJobStep } from '../generated/prisma/client.js';
 import {
@@ -20,6 +22,7 @@ type Tx = Prisma.TransactionClient;
 
 export type NextStep = {
   id: string;
+  jobId: string;
   name: StepName;
   epoch: number;
   priority: number;
@@ -65,6 +68,11 @@ export type ApplyCallbackResult =
   | { result: 'not_waiting' | 'not_found' };
 
 type StepIdentity = Pick<VideoJobStep, 'id' | 'epoch' | 'attempt'>;
+type DeadLetterStep = Pick<
+  VideoJobStep,
+  'id' | 'jobId' | 'name' | 'epoch' | 'attempt'
+>;
+type WithAlert<T> = { result: T; alert?: DeadLetterAlert };
 
 const TX_OPTIONS = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -78,9 +86,12 @@ const TERMINAL_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
 
 @Injectable()
 export class StepStateMachine {
+  private readonly logger = new Logger(StepStateMachine.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService<AppConfig, true>,
+    @Inject(ALERT_SINK) private readonly alerts: AlertSink,
   ) {}
 
   createJob(
@@ -235,9 +246,9 @@ export class StepStateMachine {
     owner: StepOwner,
     failure: { failureClass: FailureClass; error: string },
   ): Promise<FailDecision | null> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.withDeadLetterAlert<FailDecision | null>(async (tx) => {
       const step = await tx.videoJobStep.findUnique({ where: { id: stepId } });
-      if (!step || !this.isOwnedBy(step, owner)) return null;
+      if (!step || !this.isOwnedBy(step, owner)) return { result: null };
       const decision = await this.decideRetry(tx, step, failure.failureClass);
       const affected =
         decision === 'retry'
@@ -254,18 +265,28 @@ export class StepStateMachine {
                   claimed_by = NULL, claimed_until = NULL,
                   failure_class = ${failure.failureClass}, last_error = ${failure.error}, updated_at = NOW(3)
               WHERE ${this.ownedBy(stepId, owner)}`;
-      if (affected === 0) return null;
+      if (affected === 0) return { result: null };
       await this.finishAttempt(tx, step, failure.failureClass, failure.error);
-      await this.syncJob(tx, step.jobId);
-      if (decision === 'dead_letter') return { decision };
+      const job = await this.syncJob(tx, step.jobId);
+      if (decision === 'dead_letter') {
+        return {
+          result: { decision },
+          alert: this.deadLetterAlert(
+            step,
+            job.tenantId,
+            failure.failureClass,
+            failure.error,
+          ),
+        };
+      }
       const updated = await tx.videoJobStep.findUniqueOrThrow({
         where: { id: stepId },
         select: { availableAt: true },
       });
       if (updated.availableAt === null)
         throw new Error(`available_at missing after retry of step ${stepId}`);
-      return { decision, availableAt: updated.availableAt };
-    }, TX_OPTIONS);
+      return { result: { decision, availableAt: updated.availableAt } };
+    });
   }
 
   markWaitingCallback(
@@ -375,13 +396,13 @@ export class StepStateMachine {
     externalRequestId: string,
     result: CallbackResult,
   ): Promise<ApplyCallbackResult> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.withDeadLetterAlert<ApplyCallbackResult>(async (tx) => {
       const step = await tx.videoJobStep.findFirst({
         where: { externalRequestId },
       });
-      if (!step) return { result: 'not_found' };
+      if (!step) return { result: { result: 'not_found' } };
       if (step.status !== StepStatus.WAITING_CALLBACK)
-        return { result: 'not_waiting' };
+        return { result: { result: 'not_waiting' } };
 
       if (result.status === 'succeeded') {
         const output = JSON.stringify({ outputUrl: result.outputUrl ?? null });
@@ -391,9 +412,11 @@ export class StepStateMachine {
               failure_class = NULL, last_error = NULL,
               finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
           WHERE id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
-        if (affected === 0) return { result: 'not_waiting' };
+        if (affected === 0) return { result: { result: 'not_waiting' } };
         await this.finishAttempt(tx, step, AttemptOutcome.COMPLETED, null);
-        return { result: 'applied', ...(await this.advance(tx, step)) };
+        return {
+          result: { result: 'applied', ...(await this.advance(tx, step)) },
+        };
       }
 
       const error = result.error ?? 'callback failed';
@@ -402,19 +425,28 @@ export class StepStateMachine {
         SET status = ${StepStatus.DEAD_LETTER}, failure_class = ${FailureClass.PERMANENT}, last_error = ${error},
             finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
         WHERE id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
-      if (affected === 0) return { result: 'not_waiting' };
+      if (affected === 0) return { result: { result: 'not_waiting' } };
       await this.finishAttempt(tx, step, AttemptOutcome.PERMANENT, error);
-      await this.syncJob(tx, step.jobId);
-      return { result: 'applied', next: null, jobCompleted: false };
-    }, TX_OPTIONS);
+      const job = await this.syncJob(tx, step.jobId);
+      return {
+        result: { result: 'applied', next: null, jobCompleted: false },
+        alert: this.deadLetterAlert(
+          step,
+          job.tenantId,
+          FailureClass.PERMANENT,
+          error,
+        ),
+      };
+    });
   }
 
   requeueWaitingCallback(
     stepId: string,
   ): Promise<NextStep | 'dead_letter' | null> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.withDeadLetterAlert(async (tx) => {
       const step = await tx.videoJobStep.findUnique({ where: { id: stepId } });
-      if (!step || step.status !== StepStatus.WAITING_CALLBACK) return null;
+      if (!step || step.status !== StepStatus.WAITING_CALLBACK)
+        return { result: null };
       return this.requeueOrDeadLetter(
         tx,
         step,
@@ -422,13 +454,13 @@ export class StepStateMachine {
         FailureClass.TRANSIENT,
         'callback timeout',
       );
-    }, TX_OPTIONS);
+    });
   }
 
   requeueStale(stepId: string): Promise<NextStep | 'dead_letter' | null> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.withDeadLetterAlert(async (tx) => {
       const step = await tx.videoJobStep.findUnique({ where: { id: stepId } });
-      if (!step || step.status !== StepStatus.RUNNING) return null;
+      if (!step || step.status !== StepStatus.RUNNING) return { result: null };
       return this.requeueOrDeadLetter(
         tx,
         step,
@@ -436,7 +468,7 @@ export class StepStateMachine {
         FailureClass.HANG,
         'stale lease',
       );
-    }, TX_OPTIONS);
+    });
   }
 
   retryDeadLetter(stepId: string): Promise<NextStep | null> {
@@ -455,6 +487,7 @@ export class StepStateMachine {
       const job = await this.syncJob(tx, step.jobId);
       return {
         id: step.id,
+        jobId: step.jobId,
         name: step.name,
         epoch: step.epoch,
         priority: job.priority,
@@ -476,7 +509,12 @@ export class StepStateMachine {
 
   cancelJob(jobId: string): Promise<{
     cancelled: boolean;
-    removable: Array<{ id: string; name: StepName; epoch: number }>;
+    removable: Array<{
+      id: string;
+      jobId: string;
+      name: StepName;
+      epoch: number;
+    }>;
   }> {
     return this.prisma.$transaction(async (tx) => {
       const job = await tx.videoJob.findUnique({
@@ -487,7 +525,7 @@ export class StepStateMachine {
         return { cancelled: false, removable: [] };
       const removable = await tx.videoJobStep.findMany({
         where: { jobId, status: StepStatus.QUEUED },
-        select: { id: true, name: true, epoch: true },
+        select: { id: true, jobId: true, name: true, epoch: true },
       });
       await this.cancelRemaining(tx, jobId);
       return { cancelled: true, removable };
@@ -506,7 +544,7 @@ export class StepStateMachine {
       WHERE job_id = ${step.jobId} AND name = ${nextName} AND status = ${StepStatus.PENDING}`;
     const next = await tx.videoJobStep.findUniqueOrThrow({
       where: { jobId_name: { jobId: step.jobId, name: nextName } },
-      select: { id: true, name: true, epoch: true },
+      select: { id: true, jobId: true, name: true, epoch: true },
     });
     const job = await this.syncJob(tx, step.jobId);
     return { next: { ...next, priority: job.priority }, jobCompleted: false };
@@ -518,7 +556,7 @@ export class StepStateMachine {
     guard: Prisma.Sql,
     failureClass: FailureClass,
     error: string,
-  ): Promise<NextStep | 'dead_letter' | null> {
+  ): Promise<WithAlert<NextStep | 'dead_letter' | null>> {
     const retry = step.attempt < step.maxAttempts;
     const affected = retry
       ? await tx.$executeRaw`
@@ -531,17 +569,61 @@ export class StepStateMachine {
           SET status = ${StepStatus.DEAD_LETTER}, claimed_by = NULL, claimed_until = NULL,
               finished_at = NOW(3), failure_class = ${failureClass}, last_error = ${error}, updated_at = NOW(3)
           WHERE id = ${step.id} AND ${guard}`;
-    if (affected === 0) return null;
+    if (affected === 0) return { result: null };
     await this.finishAttempt(tx, step, failureClass, error);
     const job = await this.syncJob(tx, step.jobId);
-    return retry
-      ? {
+    if (retry) {
+      return {
+        result: {
           id: step.id,
+          jobId: step.jobId,
           name: step.name,
           epoch: step.epoch + 1,
           priority: job.priority,
-        }
-      : 'dead_letter';
+        },
+      };
+    }
+    return {
+      result: 'dead_letter',
+      alert: this.deadLetterAlert(step, job.tenantId, failureClass, error),
+    };
+  }
+
+  private async withDeadLetterAlert<T>(
+    run: (tx: Tx) => Promise<WithAlert<T>>,
+  ): Promise<T> {
+    const { result, alert } = await this.prisma.$transaction(run, TX_OPTIONS);
+    if (alert) this.notifyDeadLetter(alert);
+    return result;
+  }
+
+  private notifyDeadLetter(alert: DeadLetterAlert): void {
+    void this.alerts
+      .deadLetter(alert)
+      .catch((error: unknown) =>
+        this.logger.error(
+          `dead-letter alert for job ${alert.jobId} step ${alert.stepId} failed: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+  }
+
+  private deadLetterAlert(
+    step: DeadLetterStep,
+    tenantId: string,
+    failureClass: FailureClass,
+    error: string,
+  ): DeadLetterAlert {
+    return {
+      jobId: step.jobId,
+      tenantId,
+      stepId: step.id,
+      stepName: step.name,
+      epoch: step.epoch,
+      attempt: step.attempt,
+      failureClass,
+      error,
+      at: new Date(),
+    };
   }
 
   private async cancelRemaining(tx: Tx, jobId: string): Promise<void> {
@@ -557,10 +639,10 @@ export class StepStateMachine {
     tx: Tx,
     jobId: string,
     forced?: JobStatus,
-  ): Promise<Pick<VideoJob, 'status' | 'priority'>> {
+  ): Promise<Pick<VideoJob, 'status' | 'priority' | 'tenantId'>> {
     const job = await tx.videoJob.findUniqueOrThrow({
       where: { id: jobId },
-      select: { status: true, priority: true },
+      select: { status: true, priority: true, tenantId: true },
     });
     const steps = await tx.videoJobStep.findMany({
       where: { jobId },

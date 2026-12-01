@@ -11,6 +11,7 @@ import { JOB_NAMES } from '../queue/queue.constants.js';
 import { HangError, TransientError } from './errors.js';
 import { classifyFailure, isRateLimited } from './failure-classifier.js';
 import { parseStepJobId } from './job-id.js';
+import { jobTag } from './log-tag.js';
 import { StepDispatcher } from './step-dispatcher.js';
 import { StepOwner, StepStateMachine } from './step-state-machine.js';
 
@@ -21,6 +22,7 @@ export type StepContext = {
   attemptsTotal: number;
   simulate: SimulateOptions | null;
   signal: AbortSignal;
+  correlationId: string;
 };
 
 export type StepOutcome =
@@ -32,7 +34,7 @@ export type StepOutcome =
       afterCommit: (signal: AbortSignal) => Promise<void>;
     };
 
-export type StepJobData = { stepId: string };
+export type StepJobData = { stepId: string; jobId: string };
 
 export type StepJob = Pick<
   Job<StepJobData>,
@@ -94,17 +96,24 @@ export abstract class StepProcessorBase extends WorkerHost {
       throw new UnrecoverableError(`malformed step jobId "${job.opts.jobId}"`);
     }
 
+    const queuedTag = jobTag({
+      jobId: job.data.jobId,
+      stepName: this.stepName,
+      epoch: parsed.epoch,
+    });
     const row = await this.prisma.videoJobStep.findUnique({
       where: { id: job.data.stepId },
       include: { job: true },
     });
     if (!row) {
-      this.logger.warn(`step ${job.data.stepId} not found; skipping`);
+      this.logger.warn(
+        `${queuedTag} step ${job.data.stepId} not found; skipping`,
+      );
       return;
     }
     if (row.epoch !== parsed.epoch) {
       this.logger.log(
-        `step ${row.id} is at epoch ${row.epoch}, job carries ${parsed.epoch}; skipping stale job`,
+        `${queuedTag} step ${row.id} is at epoch ${row.epoch}, job carries ${parsed.epoch}; skipping stale job`,
       );
       return;
     }
@@ -117,9 +126,14 @@ export abstract class StepProcessorBase extends WorkerHost {
     if (active >= maxActive) {
       const deferMs = this.config.get('TENANT_DEFER_MS', { infer: true });
       this.logger.log(
-        `tenant ${row.job.tenantId} has ${active} running steps (max ${maxActive}); step ${row.id} deferred ${deferMs}ms`,
+        `${queuedTag} tenant ${row.job.tenantId} has ${active} running steps (max ${maxActive}); step ${row.id} deferred ${deferMs}ms`,
       );
-      await this.defer(job, token, deferMs, `tenant gate for step ${row.id}`);
+      await this.defer(
+        job,
+        token,
+        deferMs,
+        `${queuedTag} tenant gate for step ${row.id}`,
+      );
     }
 
     const workerId = this.config.get('WORKER_ID', { infer: true });
@@ -130,18 +144,22 @@ export abstract class StepProcessorBase extends WorkerHost {
     );
     if (!claimed.claimed) {
       this.logger.log(
-        `step ${row.id} not claimed (${claimed.reason}); skipping`,
+        `${queuedTag} step ${row.id} not claimed (${claimed.reason}); skipping`,
       );
       return;
     }
     const step = claimed.step;
     const owner: StepOwner = { workerId, attempt: step.attempt };
-    const heartbeat = this.startHeartbeat(step.id, owner);
+    const tag = jobTag({
+      jobId: step.jobId,
+      stepName: step.name,
+      epoch: step.epoch,
+      attempt: step.attempt,
+    });
+    const heartbeat = this.startHeartbeat(step.id, owner, tag);
     try {
       if (await this.stateMachine.isJobCancelled(step.jobId)) {
-        this.logger.log(
-          `job ${step.jobId} cancelled; abandoning step ${step.id}`,
-        );
+        this.logger.log(`${tag} job cancelled; abandoning step ${step.id}`);
         return;
       }
       const simulate = simulateSchema.nullable().parse(row.job.simulate);
@@ -155,13 +173,14 @@ export abstract class StepProcessorBase extends WorkerHost {
           attemptsTotal: claimed.attemptsTotal,
           simulate,
           signal,
+          correlationId: step.jobId,
         }),
         signal,
         timeoutMs,
       );
-      await this.settle(step.id, owner, outcome, signal);
+      await this.settle(step.id, owner, outcome, signal, tag);
     } catch (error) {
-      await this.handleFailure(step.id, owner, error, job, token);
+      await this.handleFailure(step.id, owner, error, job, token, tag);
     } finally {
       clearInterval(heartbeat);
     }
@@ -172,6 +191,7 @@ export abstract class StepProcessorBase extends WorkerHost {
     owner: StepOwner,
     outcome: StepOutcome,
     signal: AbortSignal,
+    tag: string,
   ): Promise<void> {
     if (outcome.kind === 'waiting_callback') {
       const marked = await this.stateMachine.markWaitingCallback(
@@ -181,7 +201,7 @@ export abstract class StepProcessorBase extends WorkerHost {
       );
       if (!marked) {
         this.logger.warn(
-          `step ${stepId} lost ownership before WAITING_CALLBACK`,
+          `${tag} step ${stepId} lost ownership before WAITING_CALLBACK`,
         );
         return;
       }
@@ -189,7 +209,7 @@ export abstract class StepProcessorBase extends WorkerHost {
         await outcome.afterCommit(signal);
       } catch (error) {
         this.logger.error(
-          `step ${stepId} external request ${outcome.externalRequestId} failed after WAITING_CALLBACK; callback timeout will recover: ${messageOf(error)}`,
+          `${tag} step ${stepId} external request ${outcome.externalRequestId} failed after WAITING_CALLBACK; callback timeout will recover: ${messageOf(error)}`,
         );
       }
       return;
@@ -197,7 +217,9 @@ export abstract class StepProcessorBase extends WorkerHost {
     if (outcome.kind === 'waiting_review') {
       const marked = await this.stateMachine.markWaitingReview(stepId, owner);
       if (!marked) {
-        this.logger.warn(`step ${stepId} lost ownership before WAITING_REVIEW`);
+        this.logger.warn(
+          `${tag} step ${stepId} lost ownership before WAITING_REVIEW`,
+        );
       }
       return;
     }
@@ -207,7 +229,7 @@ export abstract class StepProcessorBase extends WorkerHost {
       outcome.output,
     );
     if (!result) {
-      this.logger.warn(`step ${stepId} lost ownership before COMPLETED`);
+      this.logger.warn(`${tag} step ${stepId} lost ownership before COMPLETED`);
       return;
     }
     if (result.next) {
@@ -221,18 +243,26 @@ export abstract class StepProcessorBase extends WorkerHost {
     error: unknown,
     job: StepJob,
     token: string | undefined,
+    tag: string,
   ): Promise<void> {
     if (isRateLimited(error)) {
       const released = await this.stateMachine.releaseClaim(stepId, owner);
       if (!released) {
-        this.logger.warn(`step ${stepId} lost ownership before 429 rewind`);
+        this.logger.warn(
+          `${tag} step ${stepId} lost ownership before 429 rewind`,
+        );
       }
       const pauseMs = this.config.get('RATE_LIMIT_PAUSE_MS', { infer: true });
       await this.dispatcher.queueOf(this.stepName).rateLimit(pauseMs);
       this.logger.warn(
-        `step ${stepId} got 429; ${this.stepName} queue rate-limited for ${pauseMs}ms`,
+        `${tag} step ${stepId} got 429; ${this.stepName} queue rate-limited for ${pauseMs}ms`,
       );
-      await this.defer(job, token, pauseMs, `429 rewind for step ${stepId}`);
+      await this.defer(
+        job,
+        token,
+        pauseMs,
+        `${tag} 429 rewind for step ${stepId}`,
+      );
     }
     const failureClass = classifyFailure(error);
     const message = messageOf(error);
@@ -242,11 +272,19 @@ export abstract class StepProcessorBase extends WorkerHost {
     });
     if (!decision) {
       this.logger.warn(
-        `step ${stepId} lost ownership before failure was recorded (${failureClass}: ${message})`,
+        `${tag} step ${stepId} lost ownership before failure was recorded (${failureClass}: ${message})`,
       );
       return;
     }
-    if (decision.decision === 'retry') throw error;
+    if (decision.decision === 'retry') {
+      this.logger.warn(
+        `${tag} step failed (${failureClass}: ${message}); retry at ${decision.availableAt.toISOString()}`,
+      );
+      throw error;
+    }
+    this.logger.error(
+      `${tag} step dead-lettered (${failureClass}: ${message})`,
+    );
     throw new UnrecoverableError(message);
   }
 
@@ -265,7 +303,11 @@ export abstract class StepProcessorBase extends WorkerHost {
     throw new DelayedError();
   }
 
-  private startHeartbeat(stepId: string, owner: StepOwner): NodeJS.Timeout {
+  private startHeartbeat(
+    stepId: string,
+    owner: StepOwner,
+    tag: string,
+  ): NodeJS.Timeout {
     return setInterval(
       () => {
         void this.stateMachine
@@ -274,13 +316,13 @@ export abstract class StepProcessorBase extends WorkerHost {
             (alive) => {
               if (!alive) {
                 this.logger.warn(
-                  `heartbeat for step ${stepId} attempt ${owner.attempt} rejected: ownership lost`,
+                  `${tag} heartbeat for step ${stepId} rejected: ownership lost`,
                 );
               }
             },
             (error: unknown) =>
               this.logger.warn(
-                `heartbeat for step ${stepId} failed: ${messageOf(error)}`,
+                `${tag} heartbeat for step ${stepId} failed: ${messageOf(error)}`,
               ),
           );
       },

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { Processor } from '@nestjs/bullmq';
 import { Inject } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -13,6 +12,7 @@ import { applySimulation } from '../../providers/simulation.js';
 import { JOB_NAMES, QUEUE_NAMES } from '../../queue/queue.constants.js';
 import { workerOptionsFor } from '../../queue/worker-options.js';
 import { TransientError } from '../errors.js';
+import { buildStepJobId } from '../job-id.js';
 import { StepDispatcher } from '../step-dispatcher.js';
 import {
   StepContext,
@@ -82,12 +82,13 @@ export class RenderProcessor extends StepProcessorBase {
       where: { jobId_name: { jobId: ctx.job.id, name: StepName.PLAN } },
       select: { output: true },
     });
-    const requestId = randomUUID();
+    const requestId = buildStepJobId(ctx.step.id, ctx.step.epoch);
     const input = {
       requestId,
       jobId: ctx.job.id,
       plan: plan?.output ?? null,
       simulate: ctx.simulate,
+      correlationId: ctx.correlationId,
     };
     return {
       kind: 'waiting_callback',

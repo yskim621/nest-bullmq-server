@@ -5,7 +5,13 @@ import type { WebhookSender } from '../interfaces.js';
 export class StubWebhookSender implements WebhookSender {
   private readonly logger = new Logger(StubWebhookSender.name);
 
-  async send(url: string, payload: unknown): Promise<void> {
-    this.logger.log(`stub webhook to ${url}: ${JSON.stringify(payload)}`);
+  async send(input: {
+    url: string;
+    payload: unknown;
+    correlationId: string;
+  }): Promise<void> {
+    this.logger.log(
+      `[job=${input.correlationId}] stub webhook to ${input.url}: ${JSON.stringify(input.payload)}`,
+    );
   }
 }

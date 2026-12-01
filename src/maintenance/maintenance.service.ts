@@ -1,11 +1,12 @@
 import { InjectQueue } from '@nestjs/bullmq';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
 import { AppConfig } from '../config/env.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { JobStatus, StepName, StepStatus } from '../generated/prisma/enums.js';
 import { buildStepJobId } from '../pipeline/job-id.js';
+import { jobTag } from '../pipeline/log-tag.js';
 import { StepDispatcher } from '../pipeline/step-dispatcher.js';
 import { NextStep, StepStateMachine } from '../pipeline/step-state-machine.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -28,11 +29,13 @@ export type PlatformStats = {
 
 type QueuedRow = {
   id: string;
+  jobId: string;
   name: StepName;
   epoch: number;
   priority: number;
 };
-type WaitingRow = { id: string; externalRequestId: string };
+type StaleRow = { id: string; jobId: string };
+type WaitingRow = { id: string; jobId: string; externalRequestId: string };
 
 const PURGE_BATCH = 1000;
 const PURGEABLE_JOB_STATUSES = [JobStatus.COMPLETED, JobStatus.CANCELLED];
@@ -57,6 +60,8 @@ async function countsOf(queue: Queue): Promise<QueueStats> {
 
 @Injectable()
 export class MaintenanceService {
+  private readonly logger = new Logger(MaintenanceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly stateMachine: StepStateMachine,
@@ -71,7 +76,7 @@ export class MaintenanceService {
     const staleMicros =
       2 * this.config.get('RECONCILE_INTERVAL_MS', { infer: true }) * 1000;
     const rows = await this.prisma.$queryRaw<QueuedRow[]>`
-      SELECT s.id, s.name, s.epoch, j.priority
+      SELECT s.id, s.job_id AS jobId, s.name, s.epoch, j.priority
       FROM video_job_steps s JOIN video_jobs j ON j.id = s.job_id
       WHERE s.status = ${StepStatus.QUEUED}
         AND s.updated_at < DATE_SUB(NOW(3), INTERVAL ${staleMicros} MICROSECOND)`;
@@ -82,20 +87,25 @@ export class MaintenanceService {
         .getJob(buildStepJobId(row.id, row.epoch));
       if (existing) continue;
       await this.dispatcher.enqueueStep(row, row.priority);
+      this.logger.log(
+        `${jobTag({ jobId: row.jobId, stepName: row.name, epoch: row.epoch })} re-added missing step job`,
+      );
       readded++;
     }
     return readded;
   }
 
   async recoverStaleLeases(): Promise<number> {
-    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM video_job_steps
+    const rows = await this.prisma.$queryRaw<StaleRow[]>`
+      SELECT id, job_id AS jobId FROM video_job_steps
       WHERE status = ${StepStatus.RUNNING} AND claimed_until < NOW(3)`;
     let recovered = 0;
     for (const row of rows) {
-      if (
-        await this.enqueueRequeued(await this.stateMachine.requeueStale(row.id))
-      ) {
+      const outcome = await this.stateMachine.requeueStale(row.id);
+      if (await this.enqueueRequeued(outcome)) {
+        this.logger.warn(
+          `${jobTag({ jobId: row.jobId })} stale lease on step ${row.id} ${outcome === 'dead_letter' ? 'dead-lettered' : 'requeued'}`,
+        );
         recovered++;
       }
     }
@@ -106,7 +116,7 @@ export class MaintenanceService {
     const timeoutMicros =
       this.config.get('CALLBACK_TIMEOUT_MS', { infer: true }) * 1000;
     const rows = await this.prisma.$queryRaw<WaitingRow[]>`
-      SELECT id, external_request_id AS externalRequestId FROM video_job_steps
+      SELECT id, job_id AS jobId, external_request_id AS externalRequestId FROM video_job_steps
       WHERE status = ${StepStatus.WAITING_CALLBACK} AND external_request_id IS NOT NULL
         AND updated_at < DATE_SUB(NOW(3), INTERVAL ${timeoutMicros} MICROSECOND)`;
     let resolved = 0;
@@ -171,10 +181,16 @@ export class MaintenanceService {
 
   private async resolveTimedOut(row: WaitingRow): Promise<boolean> {
     const status = await this.renderer.getStatus(row.externalRequestId);
+    const tag = jobTag({ jobId: row.jobId });
     if (status === 'unknown') {
-      return this.enqueueRequeued(
-        await this.stateMachine.requeueWaitingCallback(row.id),
-      );
+      const outcome = await this.stateMachine.requeueWaitingCallback(row.id);
+      const requeued = await this.enqueueRequeued(outcome);
+      if (requeued) {
+        this.logger.warn(
+          `${tag} callback ${row.externalRequestId} timed out; step ${outcome === 'dead_letter' ? 'dead-lettered' : 'requeued'}`,
+        );
+      }
+      return requeued;
     }
     const applied = await this.stateMachine.applyCallback(
       row.externalRequestId,
@@ -186,6 +202,9 @@ export class MaintenanceService {
         : { status, error: 'provider reported failure' },
     );
     if (applied.result !== 'applied') return false;
+    this.logger.log(
+      `${tag} callback ${row.externalRequestId} resolved from provider status ${status}`,
+    );
     if (applied.next) {
       await this.dispatcher.enqueueStep(applied.next, applied.next.priority);
     }

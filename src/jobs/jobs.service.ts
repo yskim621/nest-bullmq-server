@@ -68,7 +68,12 @@ export class JobsService {
 
     const { job, firstStep } = created;
     await this.dispatcher.enqueueStep(
-      { id: firstStep.id, name: firstStep.name, epoch: firstStep.epoch },
+      {
+        id: firstStep.id,
+        jobId: job.id,
+        name: firstStep.name,
+        epoch: firstStep.epoch,
+      },
       job.priority,
     );
     const stored = await this.prisma.videoJob.findUniqueOrThrow({

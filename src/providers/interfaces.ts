@@ -9,7 +9,7 @@ export const RENDER_CALLBACK_SINK = Symbol('RENDER_CALLBACK_SINK');
 
 export interface LlmAnalyzer {
   analyze(
-    input: { sourceUrl: string; title: string },
+    input: { sourceUrl: string; title: string; correlationId: string },
     signal: AbortSignal,
   ): Promise<{ transcript: string; summary: string }>;
 }
@@ -23,6 +23,7 @@ export interface RenderProvider {
       jobId: string;
       plan: Prisma.JsonValue | null;
       simulate: SimulateOptions | null;
+      correlationId: string;
     },
     signal: AbortSignal,
   ): Promise<void>;
@@ -32,13 +33,16 @@ export interface RenderProvider {
 export interface PublishPlatform {
   readonly platform: string;
   publish(
-    input: { jobId: string; title: string },
+    input: { jobId: string; title: string; correlationId: string },
     signal: AbortSignal,
   ): Promise<{ platformPostId: string }>;
 }
 
 export interface WebhookSender {
-  send(url: string, payload: unknown, signal: AbortSignal): Promise<void>;
+  send(
+    input: { url: string; payload: unknown; correlationId: string },
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 export type RenderCallbackPayload = {

@@ -111,7 +111,7 @@ describe('Dead letters API (e2e, APP_ROLE=all)', () => {
       finishedAt: null,
     });
     const requeued = await queue(QUEUE_NAMES.PLAN).getJob(`${plan.id}_2`);
-    expect(requeued?.data).toEqual({ stepId: plan.id });
+    expect(requeued?.data).toEqual({ stepId: plan.id, jobId });
     expect(requeued?.opts.priority).toBe(2);
     expect((await jobById(jobId)).status).toBe('QUEUED');
     await expect(

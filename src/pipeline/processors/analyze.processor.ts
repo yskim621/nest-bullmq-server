@@ -43,7 +43,11 @@ export class AnalyzeProcessor extends StepProcessorBase {
       ctx.job.id,
     );
     const output = await this.analyzer.analyze(
-      { sourceUrl: ctx.job.sourceUrl, title: ctx.job.title },
+      {
+        sourceUrl: ctx.job.sourceUrl,
+        title: ctx.job.title,
+        correlationId: ctx.correlationId,
+      },
       ctx.signal,
     );
     return { kind: 'completed', output };

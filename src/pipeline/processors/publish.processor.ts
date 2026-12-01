@@ -43,7 +43,11 @@ export class PublishProcessor extends StepProcessorBase {
       ctx.job.id,
     );
     const { platformPostId } = await this.platform.publish(
-      { jobId: ctx.job.id, title: ctx.job.title },
+      {
+        jobId: ctx.job.id,
+        title: ctx.job.title,
+        correlationId: ctx.correlationId,
+      },
       ctx.signal,
     );
     const post = await this.prisma.platformPost.upsert({

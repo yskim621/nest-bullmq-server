@@ -24,8 +24,18 @@ export class StubRenderProvider implements RenderProvider {
     jobId: string;
     plan: Prisma.JsonValue | null;
     simulate: SimulateOptions | null;
+    correlationId: string;
   }): Promise<void> {
     const { requestId } = input;
+    if (this.statuses.has(requestId)) {
+      this.logger.log(
+        `[job=${input.correlationId}] stub render ${requestId} already submitted; ignoring duplicate`,
+      );
+      return;
+    }
+    this.logger.log(
+      `[job=${input.correlationId}] stub render ${requestId} submitted`,
+    );
     this.statuses.set(requestId, input.simulate?.renderStatus ?? 'unknown');
     if ((input.simulate?.renderCallback ?? 'auto') === 'auto') {
       setTimeout(() => {

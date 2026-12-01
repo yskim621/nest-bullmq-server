@@ -20,12 +20,20 @@ function mockQueue(name: string) {
 }
 
 async function buildDispatcher() {
-  const queues = Object.fromEntries(STEP_QUEUES.map((name) => [name, mockQueue(name)]));
+  const queues = Object.fromEntries(
+    STEP_QUEUES.map((name) => [name, mockQueue(name)]),
+  );
   const moduleRef = await Test.createTestingModule({
     providers: [
       StepDispatcher,
-      { provide: ConfigService, useValue: { get: (key: keyof typeof cfg) => cfg[key] } },
-      ...STEP_QUEUES.map((name) => ({ provide: getQueueToken(name), useValue: queues[name] })),
+      {
+        provide: ConfigService,
+        useValue: { get: (key: keyof typeof cfg) => cfg[key] },
+      },
+      ...STEP_QUEUES.map((name) => ({
+        provide: getQueueToken(name),
+        useValue: queues[name],
+      })),
     ],
   }).compile();
   return { dispatcher: moduleRef.get(StepDispatcher), queues };
@@ -39,15 +47,23 @@ describe('StepDispatcher', () => {
     expect(dispatcher.queueOf(StepName.NOTIFY).name).toBe(QUEUE_NAMES.NOTIFY);
   });
 
-  it('enqueueStep adds a step job with jobId, priority, attempts and custom backoff', async () => {
+  it('enqueueStep adds a step job carrying stepId and jobId with priority, attempts and custom backoff', async () => {
     const { dispatcher, queues } = await buildDispatcher();
 
-    await dispatcher.enqueueStep({ id: 'step-1', name: StepName.RENDER, epoch: 3 }, 5);
+    await dispatcher.enqueueStep(
+      { id: 'step-1', jobId: 'job-1', name: StepName.RENDER, epoch: 3 },
+      5,
+    );
 
     expect(queues[QUEUE_NAMES.RENDER].add).toHaveBeenCalledWith(
       'step',
-      { stepId: 'step-1' },
-      { jobId: 'step-1_3', priority: 5, attempts: 7, backoff: { type: 'custom' } },
+      { stepId: 'step-1', jobId: 'job-1' },
+      {
+        jobId: 'step-1_3',
+        priority: 5,
+        attempts: 7,
+        backoff: { type: 'custom' },
+      },
     );
     expect(queues[QUEUE_NAMES.ANALYZE].add).not.toHaveBeenCalled();
   });
@@ -57,7 +73,10 @@ describe('StepDispatcher', () => {
     queues[QUEUE_NAMES.PLAN].add.mockRejectedValueOnce(new Error('redis down'));
 
     await expect(
-      dispatcher.enqueueStep({ id: 'step-2', name: StepName.PLAN, epoch: 1 }, 1),
+      dispatcher.enqueueStep(
+        { id: 'step-2', jobId: 'job-2', name: StepName.PLAN, epoch: 1 },
+        1,
+      ),
     ).resolves.toBeUndefined();
   });
 
@@ -67,7 +86,12 @@ describe('StepDispatcher', () => {
     queues[QUEUE_NAMES.PUBLISH].getJob.mockResolvedValueOnce({ remove });
 
     await expect(
-      dispatcher.removeStepJob({ id: 'step-3', name: StepName.PUBLISH, epoch: 2 }),
+      dispatcher.removeStepJob({
+        id: 'step-3',
+        jobId: 'job-3',
+        name: StepName.PUBLISH,
+        epoch: 2,
+      }),
     ).resolves.toBe(true);
     expect(queues[QUEUE_NAMES.PUBLISH].getJob).toHaveBeenCalledWith('step-3_2');
     expect(remove).toHaveBeenCalled();
@@ -77,7 +101,12 @@ describe('StepDispatcher', () => {
     const { dispatcher } = await buildDispatcher();
 
     await expect(
-      dispatcher.removeStepJob({ id: 'step-4', name: StepName.NOTIFY, epoch: 1 }),
+      dispatcher.removeStepJob({
+        id: 'step-4',
+        jobId: 'job-4',
+        name: StepName.NOTIFY,
+        epoch: 1,
+      }),
     ).resolves.toBe(false);
   });
 
@@ -88,7 +117,12 @@ describe('StepDispatcher', () => {
     });
 
     await expect(
-      dispatcher.removeStepJob({ id: 'step-5', name: StepName.NOTIFY, epoch: 1 }),
+      dispatcher.removeStepJob({
+        id: 'step-5',
+        jobId: 'job-5',
+        name: StepName.NOTIFY,
+        epoch: 1,
+      }),
     ).resolves.toBe(false);
   });
 });

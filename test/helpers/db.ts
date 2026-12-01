@@ -40,13 +40,18 @@ export async function obliterateQueues(app: INestApplication): Promise<void> {
 export async function createTestApp(
   overrides: Partial<Record<keyof AppConfig, string>> = {},
   extraProviders: Provider[] = [],
+  overrideProviders: Array<{ token: unknown; useValue: unknown }> = [],
 ): Promise<INestApplication> {
   Object.assign(process.env, TEST_ENV_DEFAULTS, overrides);
   const { AppModule } = await import('../../src/app.module.js');
-  const moduleRef = await Test.createTestingModule({
+  const builder = Test.createTestingModule({
     imports: [AppModule],
     providers: extraProviders,
-  }).compile();
+  });
+  for (const { token, useValue } of overrideProviders) {
+    builder.overrideProvider(token).useValue(useValue);
+  }
+  const moduleRef = await builder.compile();
   const app = moduleRef.createNestApplication();
   await app.init();
   return app;

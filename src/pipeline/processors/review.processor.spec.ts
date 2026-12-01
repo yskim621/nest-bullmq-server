@@ -84,6 +84,7 @@ function ctxFor(reviewRequired: boolean): StepContext {
     attemptsTotal: 1,
     simulate: null,
     signal: new AbortController().signal,
+    correlationId: job.id,
   };
 }
 

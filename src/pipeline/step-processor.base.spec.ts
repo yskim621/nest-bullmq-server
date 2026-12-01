@@ -91,6 +91,7 @@ const claimedStep = stepRow({
 const owner = { workerId: WORKER_ID, attempt: 2 };
 const next: NextStep = {
   id: 'step-2',
+  jobId: JOB_ID,
   name: StepName.PLAN,
   epoch: 1,
   priority: 7,
@@ -108,7 +109,7 @@ class TestProcessor extends StepProcessorBase {
 
 const stepJob = (jobId = `${STEP_ID}_1`, name = 'step'): StepJob => ({
   name,
-  data: { stepId: STEP_ID },
+  data: { stepId: STEP_ID, jobId: JOB_ID },
   opts: { jobId },
   moveToDelayed: vi.fn().mockResolvedValue(undefined),
 });
@@ -412,7 +413,7 @@ describe('StepProcessorBase.processStep', () => {
     expect(sm.heartbeat).toHaveBeenCalledTimes(beats);
   });
 
-  it('counts the tenant\'s other running steps and proceeds to claim while below TENANT_MAX_ACTIVE', async () => {
+  it("counts the tenant's other running steps and proceeds to claim while below TENANT_MAX_ACTIVE", async () => {
     const { processor, sm } = await build();
     sm.countActiveForTenant.mockResolvedValue(1);
 
@@ -420,9 +421,9 @@ describe('StepProcessorBase.processStep', () => {
 
     expect(sm.countActiveForTenant).toHaveBeenCalledWith('default', JOB_ID);
     expect(sm.claim).toHaveBeenCalledTimes(1);
-    expect(
-      sm.countActiveForTenant.mock.invocationCallOrder[0],
-    ).toBeLessThan(sm.claim.mock.invocationCallOrder[0]);
+    expect(sm.countActiveForTenant.mock.invocationCallOrder[0]).toBeLessThan(
+      sm.claim.mock.invocationCallOrder[0],
+    );
   });
 
   it('tenant gate: defers the job by TENANT_DEFER_MS with the worker token and throws DelayedError without claiming', async () => {

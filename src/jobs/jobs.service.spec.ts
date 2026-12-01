@@ -11,6 +11,7 @@ const NOW = new Date('2026-01-01T00:00:00.000Z');
 
 const next: NextStep = {
   id: STEP_ID,
+  jobId: JOB_ID,
   name: StepName.PLAN,
   epoch: 2,
   priority: 3,

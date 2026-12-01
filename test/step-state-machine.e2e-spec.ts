@@ -517,7 +517,7 @@ describe('StepStateMachine (e2e)', () => {
       const result = await sm.cancelJob(job.id);
       expect(result.cancelled).toBe(true);
       expect(result.removable).toEqual([
-        { id: completed?.next?.id, name: 'PLAN', epoch: 1 },
+        { id: completed?.next?.id, jobId: job.id, name: 'PLAN', epoch: 1 },
       ]);
       expect((await stepById(step.id)).status).toBe('COMPLETED');
     });

@@ -116,7 +116,7 @@ describe('Maintenance sweeps (e2e, APP_ROLE=all)', () => {
       const added = await queue(QUEUE_NAMES.ANALYZE).getJob(
         `${firstStep.id}_1`,
       );
-      expect(added?.data).toEqual({ stepId: firstStep.id });
+      expect(added?.data).toEqual({ stepId: firstStep.id, jobId: job.id });
       expect(added?.opts.priority).toBe(2);
 
       await expect(maintenance.reconcileQueued()).resolves.toBe(0);

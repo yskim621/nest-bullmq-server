@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { AppConfig } from '../config/env.js';
 import { StepName } from '../generated/prisma/enums.js';
 import { buildCallbackJobId } from '../pipeline/job-id.js';
+import { callbackTag, jobTag } from '../pipeline/log-tag.js';
 import { StepDispatcher } from '../pipeline/step-dispatcher.js';
 import { StepStateMachine } from '../pipeline/step-state-machine.js';
 import { isUniqueViolation } from '../prisma/prisma-errors.js';
@@ -48,7 +49,7 @@ export class CallbackService implements RenderCallbackSink {
     if (result.result !== 'applied') {
       if (result.result === 'not_found') return 'retry';
       this.logger.log(
-        `callback ${providerRequestId} ignored: step is no longer waiting`,
+        `${callbackTag(providerRequestId)} ignored: step is no longer waiting`,
       );
       return 'duplicate';
     }
@@ -57,7 +58,14 @@ export class CallbackService implements RenderCallbackSink {
       data: { appliedAt: new Date() },
     });
     if (result.next) {
+      this.logger.log(
+        `${jobTag({ jobId: result.next.jobId })} callback ${providerRequestId} applied (${callback.status}); next step ${result.next.name}`,
+      );
       await this.dispatcher.enqueueStep(result.next, result.next.priority);
+    } else {
+      this.logger.log(
+        `${callbackTag(providerRequestId)} applied (${callback.status}); no next step`,
+      );
     }
     return 'applied';
   }
@@ -88,7 +96,7 @@ export class CallbackService implements RenderCallbackSink {
       );
     } catch (error) {
       this.logger.warn(
-        `enqueue failed for ${jobId}: ${error instanceof Error ? error.message : String(error)}`,
+        `${callbackTag(providerRequestId)} enqueue failed for ${jobId}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }

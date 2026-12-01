@@ -55,6 +55,7 @@ describe('Jobs API (e2e)', () => {
         statusUrl: `/jobs/${res.body.jobId}`,
       });
       expect(res.headers['idempotent-replayed']).toBeUndefined();
+      expect(res.headers['x-correlation-id']).toBe(res.body.jobId);
 
       const steps = await prisma.videoJobStep.findMany({
         where: { jobId: res.body.jobId },
@@ -70,7 +71,10 @@ describe('Jobs API (e2e)', () => {
       ]);
       await expect(pendingCount()).resolves.toBe(1);
       const queued = await analyze.getJob(`${steps[0].id}_1`);
-      expect(queued?.data).toEqual({ stepId: steps[0].id });
+      expect(queued?.data).toEqual({
+        stepId: steps[0].id,
+        jobId: res.body.jobId,
+      });
       expect(queued?.opts.priority).toBe(3);
     });
 
@@ -79,6 +83,7 @@ describe('Jobs API (e2e)', () => {
       const second = await post('key-2').expect(200);
 
       expect(second.headers['idempotent-replayed']).toBe('true');
+      expect(second.headers['x-correlation-id']).toBe(first.body.jobId);
       expect(second.body).toEqual(first.body);
       await expect(prisma.videoJob.count()).resolves.toBe(1);
       await expect(pendingCount()).resolves.toBe(1);
@@ -132,6 +137,7 @@ describe('Jobs API (e2e)', () => {
         .get(`/jobs/${created.body.jobId}`)
         .expect(200);
 
+      expect(res.headers['x-correlation-id']).toBe(created.body.jobId);
       expect(res.body).toMatchObject({
         id: created.body.jobId,
         status: 'QUEUED',
