@@ -1,7 +1,8 @@
 ---
 type: decision
 project: shared
-status: approved
+status: published
+published: 2026-12-01
 approved: 2026-12-01
 intent: wiki/raw/2026-11-30-job-queue-platform-intent.md
 ---
@@ -445,9 +446,23 @@ taskIssues: (사용 안 함)
 
 - Artifact 리뷰: md
 
+## 완료 증거 (2026-12-01)
+
+| # | intent DoD | 증명 |
+|---|---|---|
+| 1 | `POST /jobs` 접수 → RDB 행 + BullMQ 잡 → `QUEUED` | `test/jobs-api.e2e-spec.ts` "accepts a new job with 202…"(Redis `getJob` 직접 확인). 설계 변경: 같은 트랜잭션 add가 아니라 **커밋 뒤 add + reconcile 재발행 스윕**(`test/maintenance.e2e-spec.ts` "reconcileQueued re-adds…") |
+| 2 | 같은 `Idempotency-Key` 재요청은 기존 응답 | `test/jobs-api.e2e-spec.ts` replay 200·다른 본문 422·동시 10건 1잡 |
+| 3 | TRANSIENT 지수 백오프 재시도, PERMANENT 즉시 DLQ | 단위 `backoff.spec`·`failure-classifier.spec`·`step-processor.base.spec`·`worker-options.spec`; e2e `test/pipeline-retry.e2e-spec.ts`·`test/step-state-machine.e2e-spec.ts` |
+| 4 | attempts 소진 → `DEAD_LETTER`, 재투입 API | `test/pipeline-retry.e2e-spec.ts` "transient x10…"; `test/dead-letters.e2e-spec.ts` ①. 라우트는 intent의 `/jobs/:id/retry`가 아니라 단계 단위 `POST /dead-letters/:stepId/retry` |
+| 5 | hang(stalled) 회수·재시도, RDB 정합 | 단위 `step-processor.base.spec`(HANG·heartbeat)·`maintenance.service.spec`(stale); e2e `test/step-state-machine.e2e-spec.ts`(lease 만료 가로채기·epoch+1·HANG 3회 DLQ)·`test/pipeline-retry.e2e-spec.ts` "analyze hang…" |
+| 6 | 다단계가 단계별 큐를 거쳐 완료, 전이 기록 | `test/pipeline-happy-path.e2e-spec.ts`(5단계·attempt 5행·callback_events·platform_posts), `test/render-callback.e2e-spec.ts` |
+| 7 | README에 Mermaid 다이어그램·상태 머신·스키마·분담표·근거 | `README.md` 2·3·4·6·8·9·14절 (사람 확인) |
+| 8 | lint·test·test:e2e·build 통과 | 2026-12-01 Task 10 게이트: 단위 150·e2e 66 PASS, `PORT=3299` 스모크 접수→COMPLETED |
+
 ## 결정 기록
 
 - 2026-11-30 접근 A(RDB 정본 + BullMQ 전달), 정합 장치 A(단계 행 outbox + 재발행 스윕), 섹션 1~5 사용자 승인
+- 2026-12-01 구현 완료. 최종 리뷰에서 RENDER가 공급자 호출 뒤 WAITING_CALLBACK을 커밋하던 것을 설계대로 "커밋 → 트랜잭션 밖 호출(StepOutcome.afterCommit)"로 고치고(abb8fbf), 성공 단계의 failure_class·last_error를 지우도록 complete/applyCallback을 바꿨다. 이연 Minor: APP_ROLE=worker가 all과 동일(HTTP 항상 기동), 취소 시 열린 step_attempts 미종결, markWaitingCallback이 claimed_by 유지, applyCallback은 external_request_id findFirst(비유니크), 콜백 엔드포인트 인증 없음, RenderProvider.getStatus가 outputUrl 미반환, deploy 스크립트·@nestjs/mau 미사용
 - 2026-12-01 DB 세션 타임존을 UTC로 고정(`PrismaMariaDb({ timezone: 'Z' })`). Task 4 실측: MySQL 세션 time_zone이 SYSTEM(KST)이면 `NOW(3)`로 쓴 `available_at`·`claimed_until`을 Prisma(어댑터가 DATETIME을 UTC로 읽음)로 읽을 때 9시간 어긋나고 `@default(now())` 컬럼과도 어긋난다. README 함정 절 대상
 - 2026-12-01 jobId 구분자를 `:`에서 `_`로 변경(Task 3 실측: bullmq 6.7 `Job.validateOptions`가 `:` 포함 custom jobId를 거부, 3토막 예외는 삭제 예고된 호환 경로). 단계 `<stepId>_<epoch>`, 콜백 `cb_<providerRequestId>`
 - 2026-12-01 설계 통합본 사용자 승인 (이전 세션 승인 질문이 네트워크 중단으로 유실되어 재확인). 브랜치 `feature/job-queue-platform`, in-place(빈 main이라 worktree 불가)
