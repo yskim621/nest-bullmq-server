@@ -78,6 +78,8 @@ async function build() {
     isJobCancelled: vi.fn().mockResolvedValue(false),
     retryDeadLetter: vi.fn().mockResolvedValue(next),
     discardDeadLetter: vi.fn().mockResolvedValue(true),
+    approveReview: vi.fn().mockResolvedValue({ next, jobCompleted: false }),
+    rejectReview: vi.fn().mockResolvedValue(true),
   };
   const dispatcher = { enqueueStep: vi.fn().mockResolvedValue(undefined) };
   const moduleRef = await Test.createTestingModule({
@@ -199,5 +201,109 @@ describe('JobsService.discardDeadLetter', () => {
       steps: [{ id: STEP_ID, name: StepName.PLAN }],
       attempts: { total: 0, lastOutcome: null },
     });
+  });
+});
+
+describe('JobsService.review', () => {
+  it('approve: enqueues the next step only after approveReview resolved, then returns the job view', async () => {
+    const { service, sm, dispatcher, videoJob } = await build();
+    const transition = deferred<{ next: NextStep; jobCompleted: boolean }>();
+    sm.approveReview.mockReturnValue(transition.promise);
+
+    const pending = service.review(JOB_ID, {
+      decision: 'approve',
+      plan: { scenes: 7 },
+      note: 'looks good',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(sm.approveReview).toHaveBeenCalledWith(JOB_ID, {
+      plan: { scenes: 7 },
+      note: 'looks good',
+    });
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+
+    transition.resolve({ next, jobCompleted: false });
+    const view = await pending;
+
+    expect(dispatcher.enqueueStep).toHaveBeenCalledWith(next, next.priority);
+    expect(sm.approveReview.mock.invocationCallOrder[0]).toBeLessThan(
+      dispatcher.enqueueStep.mock.invocationCallOrder[0],
+    );
+    expect(dispatcher.enqueueStep.mock.invocationCallOrder[0]).toBeLessThan(
+      videoJob.findUnique.mock.invocationCallOrder[0],
+    );
+    expect(view).toMatchObject({ id: JOB_ID, steps: [{ id: STEP_ID }] });
+    expect(sm.rejectReview).not.toHaveBeenCalled();
+  });
+
+  it('approve: passes null plan and note when the body omits them', async () => {
+    const { service, sm } = await build();
+
+    await service.review(JOB_ID, { decision: 'approve' });
+
+    expect(sm.approveReview).toHaveBeenCalledWith(JOB_ID, {
+      plan: null,
+      note: null,
+    });
+  });
+
+  it('approve: does not enqueue when there is no next step', async () => {
+    const { service, sm, dispatcher } = await build();
+    sm.approveReview.mockResolvedValue({ next: null, jobCompleted: true });
+
+    const view = await service.review(JOB_ID, { decision: 'approve' });
+
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+    expect(view).toMatchObject({ id: JOB_ID });
+  });
+
+  it("approve: returns 'not_waiting' without enqueueing when the state machine refuses", async () => {
+    const { service, sm, dispatcher, videoJob } = await build();
+    sm.approveReview.mockResolvedValue('not_waiting');
+
+    await expect(service.review(JOB_ID, { decision: 'approve' })).resolves.toBe(
+      'not_waiting',
+    );
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+    expect(videoJob.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('approve: returns null when the job has no REVIEW step', async () => {
+    const { service, sm, dispatcher } = await build();
+    sm.approveReview.mockResolvedValue(null);
+
+    await expect(
+      service.review('missing', { decision: 'approve' }),
+    ).resolves.toBeNull();
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+  });
+
+  it('reject: records the rejection with the note and returns the job view without enqueueing', async () => {
+    const { service, sm, dispatcher } = await build();
+
+    const view = await service.review(JOB_ID, {
+      decision: 'reject',
+      note: 'redo',
+    });
+
+    expect(sm.rejectReview).toHaveBeenCalledWith(JOB_ID, 'redo');
+    expect(sm.approveReview).not.toHaveBeenCalled();
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+    expect(view).toMatchObject({ id: JOB_ID, status: 'CANCELLED' });
+  });
+
+  it("reject: returns 'not_waiting' and null straight from the state machine", async () => {
+    const { service, sm, videoJob } = await build();
+    sm.rejectReview.mockResolvedValue('not_waiting');
+    await expect(service.review(JOB_ID, { decision: 'reject' })).resolves.toBe(
+      'not_waiting',
+    );
+    expect(sm.rejectReview).toHaveBeenCalledWith(JOB_ID, null);
+
+    sm.rejectReview.mockResolvedValue(null);
+    await expect(
+      service.review('missing', { decision: 'reject' }),
+    ).resolves.toBeNull();
+    expect(videoJob.findUnique).not.toHaveBeenCalled();
   });
 });

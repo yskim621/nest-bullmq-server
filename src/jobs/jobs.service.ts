@@ -18,7 +18,7 @@ import {
   toJobView,
   toStepView,
 } from './job-view.js';
-import { CreateJobDto } from './jobs.schemas.js';
+import { CreateJobDto, ReviewDecisionDto } from './jobs.schemas.js';
 
 export type SubmitResult =
   { kind: 'created' | 'replayed'; job: JobView } | { kind: 'conflict' };
@@ -117,6 +117,29 @@ export class JobsService {
     const view = await this.get(id);
     if (!view) return null;
     return cancelled ? view : 'terminal';
+  }
+
+  async review(
+    id: string,
+    body: ReviewDecisionDto,
+  ): Promise<JobView | 'not_waiting' | null> {
+    if (body.decision === 'reject') {
+      const rejected = await this.stateMachine.rejectReview(
+        id,
+        body.note ?? null,
+      );
+      if (rejected !== true) return rejected;
+      return this.get(id);
+    }
+    const approved = await this.stateMachine.approveReview(id, {
+      plan: body.plan ?? null,
+      note: body.note ?? null,
+    });
+    if (approved === null || approved === 'not_waiting') return approved;
+    if (approved.next) {
+      await this.dispatcher.enqueueStep(approved.next, approved.next.priority);
+    }
+    return this.get(id);
   }
 
   async listDeadLetters(): Promise<DeadLetterView[]> {

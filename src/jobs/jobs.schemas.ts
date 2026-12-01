@@ -42,3 +42,11 @@ export const listJobsQuerySchema = z.object({
 });
 
 export type ListJobsQuery = z.infer<typeof listJobsQuerySchema>;
+
+export const reviewDecisionSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+  plan: z.record(z.string(), z.json()).optional(),
+  note: z.string().max(512).optional(),
+});
+
+export type ReviewDecisionDto = z.infer<typeof reviewDecisionSchema>;

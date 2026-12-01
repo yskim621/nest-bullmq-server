@@ -18,11 +18,16 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { JobView } from './job-view.js';
-import type { CreateJobDto, ListJobsQuery } from './jobs.schemas.js';
+import type {
+  CreateJobDto,
+  ListJobsQuery,
+  ReviewDecisionDto,
+} from './jobs.schemas.js';
 import {
   createJobSchema,
   idempotencyKeySchema,
   listJobsQuerySchema,
+  reviewDecisionSchema,
 } from './jobs.schemas.js';
 import { JobsService } from './jobs.service.js';
 import { requestFingerprint } from './request-fingerprint.js';
@@ -93,6 +98,20 @@ export class JobsController {
     if (result === null) throw new NotFoundException(`Job ${id} not found`);
     if (result === 'terminal') {
       throw new ConflictException(`Job ${id} is already in a terminal state`);
+    }
+    return result;
+  }
+
+  @Post(':id/review')
+  @HttpCode(HttpStatus.OK)
+  async review(
+    @Param('id') id: string,
+    @Body({ schema: reviewDecisionSchema }) body: ReviewDecisionDto,
+  ): Promise<JobView> {
+    const result = await this.jobs.review(id, body);
+    if (result === null) throw new NotFoundException(`Job ${id} not found`);
+    if (result === 'not_waiting') {
+      throw new ConflictException(`Job ${id} is not waiting for review`);
     }
     return result;
   }

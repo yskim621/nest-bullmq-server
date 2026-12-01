@@ -25,6 +25,7 @@ export type StepContext = {
 
 export type StepOutcome =
   | { kind: 'completed'; output: Prisma.InputJsonValue }
+  | { kind: 'waiting_review' }
   | {
       kind: 'waiting_callback';
       externalRequestId: string;
@@ -190,6 +191,13 @@ export abstract class StepProcessorBase extends WorkerHost {
         this.logger.error(
           `step ${stepId} external request ${outcome.externalRequestId} failed after WAITING_CALLBACK; callback timeout will recover: ${messageOf(error)}`,
         );
+      }
+      return;
+    }
+    if (outcome.kind === 'waiting_review') {
+      const marked = await this.stateMachine.markWaitingReview(stepId, owner);
+      if (!marked) {
+        this.logger.warn(`step ${stepId} lost ownership before WAITING_REVIEW`);
       }
       return;
     }

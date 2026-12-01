@@ -25,6 +25,7 @@ export class ReviewProcessor extends StepProcessorBase {
       ctx.signal,
       ctx.job.id,
     );
+    if (ctx.job.reviewRequired) return { kind: 'waiting_review' };
     return { kind: 'completed', output: { skipped: true } };
   }
 }

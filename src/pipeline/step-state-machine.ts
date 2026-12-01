@@ -6,6 +6,7 @@ import {
   AttemptOutcome,
   FailureClass,
   JobStatus,
+  ReviewDecisionKind,
   StepName,
   StepStatus,
 } from '../generated/prisma/enums.js';
@@ -52,6 +53,11 @@ export type CallbackResult = {
   status: 'succeeded' | 'failed';
   outputUrl?: string;
   error?: string;
+};
+
+export type ReviewApproval = {
+  plan: Prisma.InputJsonValue | null;
+  note: string | null;
 };
 
 export type ApplyCallbackResult =
@@ -278,6 +284,89 @@ export class StepStateMachine {
         select: { id: true, epoch: true, attempt: true },
       });
       await this.finishAttempt(tx, step, null, null);
+      return true;
+    }, TX_OPTIONS);
+  }
+
+  markWaitingReview(stepId: string, owner: StepOwner): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      const affected = await tx.$executeRaw`
+        UPDATE video_job_steps
+        SET status = ${StepStatus.WAITING_REVIEW}, claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
+        WHERE ${this.ownedBy(stepId, owner)}`;
+      if (affected === 0) return false;
+      const step = await tx.videoJobStep.findUniqueOrThrow({
+        where: { id: stepId },
+        select: { id: true, epoch: true, attempt: true, jobId: true },
+      });
+      await this.finishAttempt(tx, step, null, null);
+      await this.syncJob(tx, step.jobId);
+      return true;
+    }, TX_OPTIONS);
+  }
+
+  approveReview(
+    jobId: string,
+    input: ReviewApproval,
+  ): Promise<AdvanceResult | 'not_waiting' | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const review = await tx.videoJobStep.findUnique({
+        where: { jobId_name: { jobId, name: StepName.REVIEW } },
+      });
+      if (!review) return null;
+      if (review.status !== StepStatus.WAITING_REVIEW) return 'not_waiting';
+      const plan = await tx.videoJobStep.findUnique({
+        where: { jobId_name: { jobId, name: StepName.PLAN } },
+        select: { id: true, output: true },
+      });
+      await tx.reviewDecision.create({
+        data: {
+          jobId,
+          decision: ReviewDecisionKind.APPROVED,
+          plan: input.plan ?? Prisma.DbNull,
+          previousPlan: plan?.output ?? Prisma.DbNull,
+          note: input.note,
+        },
+      });
+      const planRevised = input.plan !== null && plan !== null;
+      if (planRevised) {
+        await tx.$executeRaw`
+          UPDATE video_job_steps
+          SET output = ${JSON.stringify(input.plan)}, updated_at = NOW(3)
+          WHERE id = ${plan.id}`;
+      }
+      const output = JSON.stringify({ approved: true, planRevised });
+      const affected = await tx.$executeRaw`
+        UPDATE video_job_steps
+        SET status = ${StepStatus.COMPLETED}, output = ${output},
+            failure_class = NULL, last_error = NULL, finished_at = NOW(3), updated_at = NOW(3)
+        WHERE id = ${review.id} AND status = ${StepStatus.WAITING_REVIEW}`;
+      if (affected === 0) return 'not_waiting';
+      await this.finishAttempt(tx, review, AttemptOutcome.COMPLETED, null);
+      return this.advance(tx, review);
+    }, TX_OPTIONS);
+  }
+
+  rejectReview(
+    jobId: string,
+    note: string | null,
+  ): Promise<true | 'not_waiting' | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const review = await tx.videoJobStep.findUnique({
+        where: { jobId_name: { jobId, name: StepName.REVIEW } },
+        select: { id: true, status: true },
+      });
+      if (!review) return null;
+      if (review.status !== StepStatus.WAITING_REVIEW) return 'not_waiting';
+      const affected = await tx.$executeRaw`
+        UPDATE video_job_steps
+        SET status = ${StepStatus.CANCELLED}, finished_at = NOW(3), updated_at = NOW(3)
+        WHERE id = ${review.id} AND status = ${StepStatus.WAITING_REVIEW}`;
+      if (affected === 0) return 'not_waiting';
+      await tx.reviewDecision.create({
+        data: { jobId, decision: ReviewDecisionKind.REJECTED, note },
+      });
+      await this.cancelRemaining(tx, jobId);
       return true;
     }, TX_OPTIONS);
   }

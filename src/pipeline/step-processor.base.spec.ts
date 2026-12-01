@@ -128,6 +128,7 @@ async function build(
     complete: vi.fn().mockResolvedValue({ next: null, jobCompleted: true }),
     fail: vi.fn().mockResolvedValue({ decision: 'retry', availableAt: NOW }),
     markWaitingCallback: vi.fn().mockResolvedValue(true),
+    markWaitingReview: vi.fn().mockResolvedValue(true),
     countActiveForTenant: vi.fn().mockResolvedValue(0),
     releaseClaim: vi.fn().mockResolvedValue(true),
   };
@@ -324,6 +325,28 @@ describe('StepProcessorBase.processStep', () => {
 
     await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
     expect(sm.markWaitingCallback).toHaveBeenCalledTimes(1);
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('waiting_review: marks the step with the owner and neither completes nor enqueues', async () => {
+    const { processor, sm, dispatcher } = await build();
+    processor.runImpl.mockResolvedValue({ kind: 'waiting_review' });
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+
+    expect(sm.markWaitingReview).toHaveBeenCalledWith(STEP_ID, owner);
+    expect(sm.complete).not.toHaveBeenCalled();
+    expect(sm.markWaitingCallback).not.toHaveBeenCalled();
+    expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('waiting_review: resolves without fail() when markWaitingReview reports lost ownership', async () => {
+    const { processor, sm } = await build();
+    sm.markWaitingReview.mockResolvedValue(false);
+    processor.runImpl.mockResolvedValue({ kind: 'waiting_review' });
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
     expect(sm.fail).not.toHaveBeenCalled();
   });
 
