@@ -246,6 +246,38 @@ describe('StepStateMachine (e2e)', () => {
       await expect(sm.complete(step.id, owner, {})).resolves.toBeNull();
     });
 
+    it('clears failure_class and last_error when a step completes after a TRANSIENT retry', async () => {
+      const { step } = await createAndClaimFirst('complete-3');
+      const failed = await sm.fail(
+        step.id,
+        { workerId: WORKER, attempt: 1 },
+        { failureClass: 'TRANSIENT', error: 'boom 1' },
+      );
+      expect(failed?.decision).toBe('retry');
+      const retried = await claimOrThrow(step.id, 1);
+      expect(retried.step.failureClass).toBe('TRANSIENT');
+
+      const result = await sm.complete(
+        step.id,
+        { workerId: WORKER, attempt: retried.step.attempt },
+        { ok: true },
+      );
+      expect(result?.next?.name).toBe('PLAN');
+
+      const after = await stepById(step.id);
+      expect(after.status).toBe('COMPLETED');
+      expect(after.failureClass).toBeNull();
+      expect(after.lastError).toBeNull();
+      const attempts = await prisma.stepAttempt.findMany({
+        where: { stepId: step.id },
+        orderBy: { attempt: 'asc' },
+      });
+      expect(attempts.map((a) => a.outcome)).toEqual([
+        'TRANSIENT',
+        'COMPLETED',
+      ]);
+    });
+
     it('completes the job when the last step finishes', async () => {
       const { job } = await sm.createJob(input('complete-2'));
       const { step, owner } = await runUntil(job.id, 'NOTIFY');

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Processor } from '@nestjs/bullmq';
 import { Inject } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -77,10 +78,17 @@ export class RenderProcessor extends StepProcessorBase {
       where: { jobId_name: { jobId: ctx.job.id, name: StepName.PLAN } },
       select: { output: true },
     });
-    const { requestId } = await this.renderer.submit(
-      { jobId: ctx.job.id, plan: plan?.output ?? null, simulate: ctx.simulate },
-      ctx.signal,
-    );
-    return { kind: 'waiting_callback', externalRequestId: requestId };
+    const requestId = randomUUID();
+    const input = {
+      requestId,
+      jobId: ctx.job.id,
+      plan: plan?.output ?? null,
+      simulate: ctx.simulate,
+    };
+    return {
+      kind: 'waiting_callback',
+      externalRequestId: requestId,
+      afterCommit: (signal) => this.renderer.submit(input, signal),
+    };
   }
 }

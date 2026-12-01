@@ -130,6 +130,8 @@ describe('Dead letters API (e2e, APP_ROLE=all)', () => {
       status: 'COMPLETED',
       epoch: 2,
       attempt: 2,
+      failureClass: null,
+      lastError: null,
     });
     await expect(outcomesOf(plan.id)).resolves.toEqual([
       'TRANSIENT',

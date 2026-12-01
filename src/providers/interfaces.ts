@@ -19,12 +19,13 @@ export type RenderStatus = 'succeeded' | 'failed' | 'unknown';
 export interface RenderProvider {
   submit(
     input: {
+      requestId: string;
       jobId: string;
       plan: Prisma.JsonValue | null;
       simulate: SimulateOptions | null;
     },
     signal: AbortSignal,
-  ): Promise<{ requestId: string }>;
+  ): Promise<void>;
   getStatus(requestId: string): Promise<RenderStatus>;
 }
 

@@ -113,13 +113,11 @@ async function build(
 ) {
   const findUnique = vi.fn().mockResolvedValue(row);
   const sm = {
-    claim: vi
-      .fn()
-      .mockResolvedValue({
-        claimed: true,
-        step: claimedStep,
-        attemptsTotal: 3,
-      }),
+    claim: vi.fn().mockResolvedValue({
+      claimed: true,
+      step: claimedStep,
+      attemptsTotal: 3,
+    }),
     heartbeat: vi.fn().mockResolvedValue(true),
     isJobCancelled: vi.fn().mockResolvedValue(false),
     complete: vi.fn().mockResolvedValue({ next: null, jobCompleted: true }),
@@ -254,6 +252,7 @@ describe('StepProcessorBase.processStep', () => {
     processor.runImpl.mockResolvedValue({
       kind: 'waiting_callback',
       externalRequestId: 'req-9',
+      afterCommit: vi.fn().mockResolvedValue(undefined),
     });
 
     await processor.processStep(stepJob());
@@ -265,6 +264,56 @@ describe('StepProcessorBase.processStep', () => {
     );
     expect(sm.complete).not.toHaveBeenCalled();
     expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
+  });
+
+  it('waiting_callback: calls afterCommit with the run signal only after markWaitingCallback resolved', async () => {
+    const { processor, sm } = await build();
+    const afterCommit = vi
+      .fn<(signal: AbortSignal) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    processor.runImpl.mockResolvedValue({
+      kind: 'waiting_callback',
+      externalRequestId: 'req-9',
+      afterCommit,
+    });
+
+    await processor.processStep(stepJob());
+
+    expect(afterCommit).toHaveBeenCalledTimes(1);
+    expect(afterCommit.mock.calls[0][0]).toBe(
+      processor.runImpl.mock.calls[0][0].signal,
+    );
+    expect(sm.markWaitingCallback.mock.invocationCallOrder[0]).toBeLessThan(
+      afterCommit.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('waiting_callback: does not call afterCommit when markWaitingCallback reports lost ownership', async () => {
+    const { processor, sm } = await build();
+    sm.markWaitingCallback.mockResolvedValue(false);
+    const afterCommit = vi.fn().mockResolvedValue(undefined);
+    processor.runImpl.mockResolvedValue({
+      kind: 'waiting_callback',
+      externalRequestId: 'req-9',
+      afterCommit,
+    });
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+    expect(afterCommit).not.toHaveBeenCalled();
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('waiting_callback: resolves without calling fail when afterCommit rejects', async () => {
+    const { processor, sm } = await build();
+    processor.runImpl.mockResolvedValue({
+      kind: 'waiting_callback',
+      externalRequestId: 'req-9',
+      afterCommit: vi.fn().mockRejectedValue(new Error('provider down')),
+    });
+
+    await expect(processor.processStep(stepJob())).resolves.toBeUndefined();
+    expect(sm.markWaitingCallback).toHaveBeenCalledTimes(1);
+    expect(sm.fail).not.toHaveBeenCalled();
   });
 
   it('on failure with retry: records the classified failure and rethrows the original error', async () => {

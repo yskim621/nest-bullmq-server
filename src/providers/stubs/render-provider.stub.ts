@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '../../generated/prisma/client.js';
 import { SimulateOptions } from '../../jobs/jobs.schemas.js';
@@ -21,11 +20,12 @@ export class StubRenderProvider implements RenderProvider {
   ) {}
 
   async submit(input: {
+    requestId: string;
     jobId: string;
     plan: Prisma.JsonValue | null;
     simulate: SimulateOptions | null;
-  }): Promise<{ requestId: string }> {
-    const requestId = randomUUID();
+  }): Promise<void> {
+    const { requestId } = input;
     this.statuses.set(requestId, input.simulate?.renderStatus ?? 'unknown');
     if ((input.simulate?.renderCallback ?? 'auto') === 'auto') {
       setTimeout(() => {
@@ -42,7 +42,6 @@ export class StubRenderProvider implements RenderProvider {
           );
       }, AUTO_CALLBACK_DELAY_MS);
     }
-    return { requestId };
   }
 
   async getStatus(requestId: string): Promise<RenderStatus> {

@@ -40,8 +40,8 @@ flowchart LR
   PA -->|CAS 전이 → 커밋 → add| QP[[video-plan]]
   QP --> PP[PlanProcessor] --> QR[[video-render]]
   QR --> PR[RenderProcessor]
-  PR -->|submit| RP[StubRenderProvider]
-  PR -->|WAITING_CALLBACK| DB
+  PR -->|WAITING_CALLBACK<br/>+ external_request_id 커밋| DB
+  PR -->|커밋 뒤 submit requestId| RP[StubRenderProvider]
   RP -. 콜백 .-> CB[POST /callbacks/render<br/>CallbackService]
   CB -->|callback_events INSERT| DB
   CB -->|apply-callback 잡<br/>jobId cb_requestId| QR
@@ -197,7 +197,7 @@ stateDiagram-v2
 4. **heartbeat 시작** — `HEARTBEAT_MS`마다 `claimed_until = NOW(3) + LEASE_MS`를 소유권 조건으로 연장한다.
 5. **취소 확인** — `isJobCancelled`가 참이면 run 없이 끝낸다(행은 이미 `cancelJob`이 CANCELLED로 바꿔 놓았다).
 6. **run** — `AbortSignal.timeout(STEP_TIMEOUT_MS)`를 넘겨 실행하고, 시그널이 먼저 울리면 `HangError`로 reject한다. `applySimulation`이 `simulate` 옵션에 따라 여기서 실패를 주입한다.
-7. **정착** — `kind: 'completed'`면 `complete(stepId, owner, output)`(COMPLETED + 다음 단계 PENDING→QUEUED + 잡 상태 재계산을 한 트랜잭션에서) → 커밋 뒤 `StepDispatcher.enqueueStep(next)`. `kind: 'waiting_callback'`이면 `markWaitingCallback(stepId, owner, externalRequestId)`.
+7. **정착** — `kind: 'completed'`면 `complete(stepId, owner, output)`(COMPLETED + 다음 단계 PENDING→QUEUED + 잡 상태 재계산을 한 트랜잭션에서) → 커밋 뒤 `StepDispatcher.enqueueStep(next)`. `kind: 'waiting_callback'`이면 `markWaitingCallback(stepId, owner, externalRequestId)`을 먼저 커밋하고, 성공했을 때만 트랜잭션 밖에서 `afterCommit(signal)`로 공급자를 호출한다. `afterCommit`이 실패해도 행은 이미 WAITING_CALLBACK이므로 fail 경로로 보내지 않고 로그만 남긴다(콜백 타임아웃 폴백이 복구).
 8. **실패 처리** — `classifyFailure(error)`로 TRANSIENT/HANG/PERMANENT를 정하고 `fail(stepId, owner, …)`이 RDB에서 retry/dead_letter를 결정한다. retry면 원래 에러를 rethrow해 BullMQ가 백오프 뒤 재시도하게 하고, dead_letter면 `UnrecoverableError`로 바꿔 BullMQ도 재시도를 멈추게 한다. 소유권을 잃어 `fail`이 null을 돌려주면 던지지 않고 끝낸다.
 
 `finally`에서 heartbeat 타이머를 멈춘다. `RenderProcessor`만 `process`를 override해 같은 큐의 `apply-callback` 잡을 `CallbackService.apply`로 보낸다(9절).
@@ -265,10 +265,10 @@ stateDiagram-v2
 
 ## 9. 외부 콜백 흐름
 
-1. `RenderProcessor.run`이 `StubRenderProvider.submit`을 호출해 `requestId`를 받고 `{ kind: 'waiting_callback', externalRequestId }`를 돌려준다. 베이스가 `markWaitingCallback`으로 `WAITING_CALLBACK` + `external_request_id`를 커밋한다.
+1. `RenderProcessor.run`이 `requestId`를 만들어(`randomUUID`) `{ kind: 'waiting_callback', externalRequestId, afterCommit }`으로 돌려주면 베이스가 `markWaitingCallback`으로 `WAITING_CALLBACK` + `external_request_id`를 **먼저** 커밋하고, 그 뒤 트랜잭션 밖에서 `afterCommit`으로 `StubRenderProvider.submit({ requestId, … })`을 호출한다. 호출이 실패해도 행은 WAITING_CALLBACK으로 남아 콜백 타임아웃 폴백(5번)이 복구한다. 커밋과 호출 사이에 프로세스가 죽어도 공급자 요청이 고아가 되지 않는다.
 2. 공급자가 `POST /callbacks/render`를 부른다(스텁은 `renderCallback: 'auto'`일 때 200ms 뒤 자기 자신에게 `succeeded`를 보낸다). `CallbackService.receive`는 `callback_events`에 INSERT하고(`provider_request_id` UNIQUE 위반이면 `duplicate: true`로 응답만), 새 이벤트일 때만 render 큐에 `apply-callback` 잡(jobId `cb_<providerRequestId>`)을 add한다. HTTP 응답은 항상 `200 { accepted: true, duplicate }`.
 3. `RenderProcessor.process`가 `apply-callback` 잡을 받아 `CallbackService.apply` → `StepStateMachine.applyCallback`. `WHERE status = 'WAITING_CALLBACK'` 조건부 UPDATE로 `succeeded`면 COMPLETED + 다음 단계 QUEUED, `failed`면 DEAD_LETTER(PERMANENT). 적용되면 `applied_at`을 찍고 PUBLISH를 add한다.
-4. **콜백 선착**: 콜백이 1번의 커밋보다 먼저 도착하면 `external_request_id`로 행을 못 찾아 `not_found` → `apply`가 `'retry'` → 처리기가 `TransientError`를 던져 BullMQ가 백오프 뒤 다시 시도한다(최대 `ATTEMPTS_RENDER`). 이미 다른 경로로 끝난 단계면 `not_waiting` → 무시.
+4. **콜백 선착**: 커밋 뒤 호출이라 보통 발생하지 않지만, 발생하면(콜백이 1번의 커밋보다 먼저 도착) `external_request_id`로 행을 못 찾아 `not_found` → `apply`가 `'retry'` → 처리기가 `TransientError`를 던져 BullMQ가 백오프 뒤 다시 시도한다(최대 `ATTEMPTS_RENDER`). 이미 다른 경로로 끝난 단계면 `not_waiting` → 무시.
 5. **타임아웃 폴백**(`resolveCallbackTimeouts`): `WAITING_CALLBACK`이 `CALLBACK_TIMEOUT_MS`를 넘기면 공급자 `getStatus`로 묻는다.
    - `succeeded` → `applyCallback(succeeded)`(outputUrl은 스텁 형식 고정).
    - `failed` → `applyCallback(failed)` → DEAD_LETTER.
@@ -427,4 +427,4 @@ e2e는 `.env`의 MySQL·Redis를 그대로 쓰되 `QUEUE_PREFIX=nq-test`로 키�
 - **READ COMMITTED**: 모든 상태 머신 트랜잭션은 `isolationLevel: 'ReadCommitted'`. 한 행을 조건부 UPDATE 한 번으로 바꾸고 그 결과를 같은 트랜잭션에서 다시 읽는 패턴이라 REPEATABLE READ의 스냅샷이 필요 없고, 갭 락으로 인한 교착을 피한다.
 - **샌드박스 프로세서 전환 지점**: 지금 처리기는 전부 인프로세스 `WorkerHost`다(무거운 단계가 전부 스텁이라 분리 효과가 없다). CPU 바운드 단계가 생기면 그 큐만 `BullModule.registerQueue({ processors: [...] })`로 별도 프로세스에 분리한다. 샌드박스 프로세서는 DI를 못 쓰므로 `StepStateMachine` 호출을 파일 안에서 직접 구성해야 한다.
 - **보관 정리 대안**: `purgeExpired`는 1,000건씩 DELETE한다. 하루 수십만 건 이상이면 `created_at` 월 파티션을 두고 `ALTER TABLE … DROP PARTITION`이 낫다.
-- **알려진 한계(미구현)**: 콜백 엔드포인트 인증 없음. 성공으로 끝난 단계에도 마지막 실패의 `failure_class`·`last_error`가 남는다(재시도 뒤 성공한 경우). 취소 시 열려 있는 `step_attempts` 행을 닫지 않는다. `RenderProvider.getStatus`가 outputUrl을 돌려주지 않아 타임아웃 폴백의 `outputUrl`은 스텁 형식(`https://render.stub/<id>.mp4`) 고정.
+- **알려진 한계(미구현)**: 콜백 엔드포인트 인증 없음. 취소 시 열려 있는 `step_attempts` 행을 닫지 않는다. `RenderProvider.getStatus`가 outputUrl을 돌려주지 않아 타임아웃 폴백의 `outputUrl`은 스텁 형식(`https://render.stub/<id>.mp4`) 고정.

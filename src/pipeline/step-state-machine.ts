@@ -176,6 +176,7 @@ export class StepStateMachine {
       const affected = await tx.$executeRaw`
         UPDATE video_job_steps
         SET status = ${StepStatus.COMPLETED}, output = ${JSON.stringify(output)},
+            failure_class = NULL, last_error = NULL,
             finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
         WHERE ${this.ownedBy(stepId, owner)}`;
       if (affected === 0) return null;
@@ -262,6 +263,7 @@ export class StepStateMachine {
         const affected = await tx.$executeRaw`
           UPDATE video_job_steps
           SET status = ${StepStatus.COMPLETED}, output = ${output},
+              failure_class = NULL, last_error = NULL,
               finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
           WHERE id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
         if (affected === 0) return { result: 'not_waiting' };
@@ -347,9 +349,7 @@ export class StepStateMachine {
     }, TX_OPTIONS);
   }
 
-  cancelJob(
-    jobId: string,
-  ): Promise<{
+  cancelJob(jobId: string): Promise<{
     cancelled: boolean;
     removable: Array<{ id: string; name: StepName; epoch: number }>;
   }> {

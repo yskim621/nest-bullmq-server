@@ -25,7 +25,11 @@ export type StepContext = {
 
 export type StepOutcome =
   | { kind: 'completed'; output: Prisma.InputJsonValue }
-  | { kind: 'waiting_callback'; externalRequestId: string };
+  | {
+      kind: 'waiting_callback';
+      externalRequestId: string;
+      afterCommit: (signal: AbortSignal) => Promise<void>;
+    };
 
 export type StepJobData = { stepId: string };
 
@@ -138,7 +142,7 @@ export abstract class StepProcessorBase extends WorkerHost {
         signal,
         timeoutMs,
       );
-      await this.settle(step.id, owner, outcome);
+      await this.settle(step.id, owner, outcome, signal);
     } catch (error) {
       await this.handleFailure(step.id, owner, error);
     } finally {
@@ -150,6 +154,7 @@ export abstract class StepProcessorBase extends WorkerHost {
     stepId: string,
     owner: StepOwner,
     outcome: StepOutcome,
+    signal: AbortSignal,
   ): Promise<void> {
     if (outcome.kind === 'waiting_callback') {
       const marked = await this.stateMachine.markWaitingCallback(
@@ -160,6 +165,14 @@ export abstract class StepProcessorBase extends WorkerHost {
       if (!marked) {
         this.logger.warn(
           `step ${stepId} lost ownership before WAITING_CALLBACK`,
+        );
+        return;
+      }
+      try {
+        await outcome.afterCommit(signal);
+      } catch (error) {
+        this.logger.error(
+          `step ${stepId} external request ${outcome.externalRequestId} failed after WAITING_CALLBACK; callback timeout will recover: ${messageOf(error)}`,
         );
       }
       return;
