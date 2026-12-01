@@ -40,6 +40,7 @@ export class NotifyProcessor extends StepProcessorBase {
       ctx.simulate,
       ctx.attemptsTotal,
       ctx.signal,
+      ctx.job.id,
     );
     if (ctx.job.callbackUrl === null) {
       return { kind: 'completed', output: { skipped: true } };

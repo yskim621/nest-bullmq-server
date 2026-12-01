@@ -26,7 +26,7 @@ export type ApplyCallbackJobData = { providerRequestId: string };
 
 export type RenderJob = Pick<
   Job<StepJobData | ApplyCallbackJobData>,
-  'name' | 'data' | 'opts'
+  'name' | 'data' | 'opts' | 'moveToDelayed'
 >;
 
 @Processor(
@@ -47,7 +47,7 @@ export class RenderProcessor extends StepProcessorBase {
     super(prisma, stateMachine, dispatcher, config);
   }
 
-  override async process(job: RenderJob): Promise<void> {
+  override async process(job: RenderJob, token?: string): Promise<void> {
     const { name, data, opts } = job;
     if (name === JOB_NAMES.APPLY_CALLBACK) {
       if (!('providerRequestId' in data)) {
@@ -64,7 +64,10 @@ export class RenderProcessor extends StepProcessorBase {
     if (!('stepId' in data)) {
       throw new UnrecoverableError(`step job ${opts.jobId} has no stepId`);
     }
-    return this.processStep({ name, data, opts });
+    return this.processStep(
+      { name, data, opts, moveToDelayed: job.moveToDelayed.bind(job) },
+      token,
+    );
   }
 
   async run(ctx: StepContext): Promise<StepOutcome> {
@@ -73,6 +76,7 @@ export class RenderProcessor extends StepProcessorBase {
       ctx.simulate,
       ctx.attemptsTotal,
       ctx.signal,
+      ctx.job.id,
     );
     const plan = await this.prisma.videoJobStep.findUnique({
       where: { jobId_name: { jobId: ctx.job.id, name: StepName.PLAN } },

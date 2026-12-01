@@ -69,7 +69,12 @@ function jobOf(
   data: RenderJob['data'],
   jobId = `${name}-id`,
 ): RenderJob {
-  return { name, data, opts: { jobId } };
+  return {
+    name,
+    data,
+    opts: { jobId },
+    moveToDelayed: vi.fn().mockResolvedValue(undefined),
+  };
 }
 
 async function build() {
@@ -80,7 +85,10 @@ async function build() {
     providers: [
       RenderProcessor,
       { provide: PrismaService, useValue: { videoJobStep: { findUnique } } },
-      { provide: StepStateMachine, useValue: { claim: vi.fn() } },
+      {
+        provide: StepStateMachine,
+        useValue: { claim: vi.fn(), countActiveForTenant: vi.fn() },
+      },
       { provide: StepDispatcher, useValue: { enqueueStep: vi.fn() } },
       {
         provide: ConfigService,

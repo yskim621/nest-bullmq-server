@@ -1,15 +1,15 @@
 import { WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Job, UnrecoverableError } from 'bullmq';
+import { DelayedError, Job, UnrecoverableError } from 'bullmq';
 import { AppConfig } from '../config/env.js';
 import { Prisma, VideoJob, VideoJobStep } from '../generated/prisma/client.js';
 import { StepName } from '../generated/prisma/enums.js';
 import { SimulateOptions, simulateSchema } from '../jobs/jobs.schemas.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { JOB_NAMES } from '../queue/queue.constants.js';
-import { HangError } from './errors.js';
-import { classifyFailure } from './failure-classifier.js';
+import { HangError, TransientError } from './errors.js';
+import { classifyFailure, isRateLimited } from './failure-classifier.js';
 import { parseStepJobId } from './job-id.js';
 import { StepDispatcher } from './step-dispatcher.js';
 import { StepOwner, StepStateMachine } from './step-state-machine.js';
@@ -33,7 +33,10 @@ export type StepOutcome =
 
 export type StepJobData = { stepId: string };
 
-export type StepJob = Pick<Job<StepJobData>, 'name' | 'data' | 'opts'>;
+export type StepJob = Pick<
+  Job<StepJobData>,
+  'name' | 'data' | 'opts' | 'moveToDelayed'
+>;
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -74,11 +77,11 @@ export abstract class StepProcessorBase extends WorkerHost {
 
   abstract run(ctx: StepContext): Promise<StepOutcome>;
 
-  process(job: Job<StepJobData>): Promise<void> {
-    return this.processStep(job);
+  process(job: Job<StepJobData>, token?: string): Promise<void> {
+    return this.processStep(job, token);
   }
 
-  async processStep(job: StepJob): Promise<void> {
+  async processStep(job: StepJob, token?: string): Promise<void> {
     if (job.name !== JOB_NAMES.STEP) {
       throw new UnrecoverableError(
         `unexpected job name "${job.name}" on ${this.stepName} queue`,
@@ -103,6 +106,19 @@ export abstract class StepProcessorBase extends WorkerHost {
         `step ${row.id} is at epoch ${row.epoch}, job carries ${parsed.epoch}; skipping stale job`,
       );
       return;
+    }
+
+    const active = await this.stateMachine.countActiveForTenant(
+      row.job.tenantId,
+      row.jobId,
+    );
+    const maxActive = this.config.get('TENANT_MAX_ACTIVE', { infer: true });
+    if (active >= maxActive) {
+      const deferMs = this.config.get('TENANT_DEFER_MS', { infer: true });
+      this.logger.log(
+        `tenant ${row.job.tenantId} has ${active} running steps (max ${maxActive}); step ${row.id} deferred ${deferMs}ms`,
+      );
+      await this.defer(job, token, deferMs, `tenant gate for step ${row.id}`);
     }
 
     const workerId = this.config.get('WORKER_ID', { infer: true });
@@ -144,7 +160,7 @@ export abstract class StepProcessorBase extends WorkerHost {
       );
       await this.settle(step.id, owner, outcome, signal);
     } catch (error) {
-      await this.handleFailure(step.id, owner, error);
+      await this.handleFailure(step.id, owner, error, job, token);
     } finally {
       clearInterval(heartbeat);
     }
@@ -195,7 +211,21 @@ export abstract class StepProcessorBase extends WorkerHost {
     stepId: string,
     owner: StepOwner,
     error: unknown,
+    job: StepJob,
+    token: string | undefined,
   ): Promise<void> {
+    if (isRateLimited(error)) {
+      const released = await this.stateMachine.releaseClaim(stepId, owner);
+      if (!released) {
+        this.logger.warn(`step ${stepId} lost ownership before 429 rewind`);
+      }
+      const pauseMs = this.config.get('RATE_LIMIT_PAUSE_MS', { infer: true });
+      await this.dispatcher.queueOf(this.stepName).rateLimit(pauseMs);
+      this.logger.warn(
+        `step ${stepId} got 429; ${this.stepName} queue rate-limited for ${pauseMs}ms`,
+      );
+      await this.defer(job, token, pauseMs, `429 rewind for step ${stepId}`);
+    }
     const failureClass = classifyFailure(error);
     const message = messageOf(error);
     const decision = await this.stateMachine.fail(stepId, owner, {
@@ -210,6 +240,21 @@ export abstract class StepProcessorBase extends WorkerHost {
     }
     if (decision.decision === 'retry') throw error;
     throw new UnrecoverableError(message);
+  }
+
+  private async defer(
+    job: StepJob,
+    token: string | undefined,
+    deferMs: number,
+    what: string,
+  ): Promise<never> {
+    try {
+      await job.moveToDelayed(Date.now() + deferMs, token);
+    } catch (error) {
+      this.logger.warn(`${what}: defer failed: ${messageOf(error)}`);
+      throw new TransientError(`${what}: defer failed`, { cause: error });
+    }
+    throw new DelayedError();
   }
 
   private startHeartbeat(stepId: string, owner: StepOwner): NodeJS.Timeout {

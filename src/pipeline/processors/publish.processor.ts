@@ -40,6 +40,7 @@ export class PublishProcessor extends StepProcessorBase {
       ctx.simulate,
       ctx.attemptsTotal,
       ctx.signal,
+      ctx.job.id,
     );
     const { platformPostId } = await this.platform.publish(
       { jobId: ctx.job.id, title: ctx.job.title },

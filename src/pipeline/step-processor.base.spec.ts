@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
-import { UnrecoverableError } from 'bullmq';
+import { DelayedError, UnrecoverableError } from 'bullmq';
 import { loadConfig } from '../config/env.js';
 import { VideoJob, VideoJobStep } from '../generated/prisma/client.js';
 import {
@@ -31,6 +31,7 @@ const cfg = loadConfig({
   WORKER_ID,
   HEARTBEAT_MS: '5',
   STEP_TIMEOUT_MS: '30',
+  RATE_LIMIT_PAUSE_MS: '300',
 });
 
 const job: VideoJob = {
@@ -49,6 +50,7 @@ const job: VideoJob = {
   simulate: {
     analyze: 'transient',
     transientFailures: 1,
+    rateLimitedTimes: 1,
     renderCallback: 'auto',
     renderStatus: 'unknown',
   },
@@ -108,6 +110,7 @@ const stepJob = (jobId = `${STEP_ID}_1`, name = 'step'): StepJob => ({
   name,
   data: { stepId: STEP_ID },
   opts: { jobId },
+  moveToDelayed: vi.fn().mockResolvedValue(undefined),
 });
 
 async function build(
@@ -125,8 +128,14 @@ async function build(
     complete: vi.fn().mockResolvedValue({ next: null, jobCompleted: true }),
     fail: vi.fn().mockResolvedValue({ decision: 'retry', availableAt: NOW }),
     markWaitingCallback: vi.fn().mockResolvedValue(true),
+    countActiveForTenant: vi.fn().mockResolvedValue(0),
+    releaseClaim: vi.fn().mockResolvedValue(true),
   };
-  const dispatcher = { enqueueStep: vi.fn().mockResolvedValue(undefined) };
+  const queue = { rateLimit: vi.fn().mockResolvedValue(undefined) };
+  const dispatcher = {
+    enqueueStep: vi.fn().mockResolvedValue(undefined),
+    queueOf: vi.fn().mockReturnValue(queue),
+  };
   const moduleRef = await Test.createTestingModule({
     providers: [
       TestProcessor,
@@ -144,7 +153,7 @@ async function build(
     kind: 'completed',
     output: { ok: true },
   });
-  return { processor, findUnique, sm, dispatcher };
+  return { processor, findUnique, sm, dispatcher, queue };
 }
 
 describe('StepProcessorBase.processStep', () => {
@@ -378,5 +387,138 @@ describe('StepProcessorBase.processStep', () => {
     expect(beats).toBeGreaterThanOrEqual(2);
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(sm.heartbeat).toHaveBeenCalledTimes(beats);
+  });
+
+  it('counts the tenant\'s other running steps and proceeds to claim while below TENANT_MAX_ACTIVE', async () => {
+    const { processor, sm } = await build();
+    sm.countActiveForTenant.mockResolvedValue(1);
+
+    await processor.processStep(stepJob(), 'tok');
+
+    expect(sm.countActiveForTenant).toHaveBeenCalledWith('default', JOB_ID);
+    expect(sm.claim).toHaveBeenCalledTimes(1);
+    expect(
+      sm.countActiveForTenant.mock.invocationCallOrder[0],
+    ).toBeLessThan(sm.claim.mock.invocationCallOrder[0]);
+  });
+
+  it('tenant gate: defers the job by TENANT_DEFER_MS with the worker token and throws DelayedError without claiming', async () => {
+    const { processor, sm } = await build();
+    sm.countActiveForTenant.mockResolvedValue(2);
+    const job = stepJob();
+    const before = Date.now();
+
+    await expect(processor.processStep(job, 'tok')).rejects.toBeInstanceOf(
+      DelayedError,
+    );
+
+    expect(job.moveToDelayed).toHaveBeenCalledTimes(1);
+    const [timestamp, token] = vi.mocked(job.moveToDelayed).mock.calls[0];
+    expect(timestamp).toBeGreaterThanOrEqual(before + 1000);
+    expect(timestamp).toBeLessThanOrEqual(Date.now() + 1000);
+    expect(token).toBe('tok');
+    expect(sm.claim).not.toHaveBeenCalled();
+    expect(processor.runImpl).not.toHaveBeenCalled();
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('tenant gate: throws TransientError when moveToDelayed fails, still without claiming', async () => {
+    const { processor, sm } = await build();
+    sm.countActiveForTenant.mockResolvedValue(2);
+    const job = stepJob();
+    vi.mocked(job.moveToDelayed).mockRejectedValue(new Error('lock lost'));
+
+    await expect(processor.processStep(job)).rejects.toBeInstanceOf(
+      TransientError,
+    );
+    expect(sm.claim).not.toHaveBeenCalled();
+  });
+
+  it('429 (status): releases the claim, rate-limits the step queue for RATE_LIMIT_PAUSE_MS, delays the job by the same pause with the token (in that order) and throws DelayedError without fail()', async () => {
+    const { processor, sm, dispatcher, queue } = await build();
+    processor.runImpl.mockRejectedValue(
+      Object.assign(new Error('too many requests'), { status: 429 }),
+    );
+    const job = stepJob();
+    const before = Date.now();
+
+    await expect(processor.processStep(job, 'tok')).rejects.toBeInstanceOf(
+      DelayedError,
+    );
+
+    expect(sm.releaseClaim).toHaveBeenCalledWith(STEP_ID, owner);
+    expect(dispatcher.queueOf).toHaveBeenCalledWith(StepName.ANALYZE);
+    expect(queue.rateLimit).toHaveBeenCalledWith(300);
+    const moveToDelayed = vi.mocked(job.moveToDelayed);
+    expect(moveToDelayed).toHaveBeenCalledTimes(1);
+    const [timestamp, token] = moveToDelayed.mock.calls[0];
+    expect(timestamp).toBeGreaterThanOrEqual(before + 300);
+    expect(timestamp).toBeLessThanOrEqual(Date.now() + 300);
+    expect(token).toBe('tok');
+    expect(sm.releaseClaim.mock.invocationCallOrder[0]).toBeLessThan(
+      queue.rateLimit.mock.invocationCallOrder[0],
+    );
+    expect(queue.rateLimit.mock.invocationCallOrder[0]).toBeLessThan(
+      moveToDelayed.mock.invocationCallOrder[0],
+    );
+    expect(sm.fail).not.toHaveBeenCalled();
+    expect(sm.complete).not.toHaveBeenCalled();
+  });
+
+  it('429 (statusCode): is treated the same as status', async () => {
+    const { processor, sm, queue } = await build();
+    processor.runImpl.mockRejectedValue(
+      Object.assign(new Error('slow down'), { statusCode: 429 }),
+    );
+
+    await expect(processor.processStep(stepJob())).rejects.toBeInstanceOf(
+      DelayedError,
+    );
+    expect(sm.releaseClaim).toHaveBeenCalledTimes(1);
+    expect(queue.rateLimit).toHaveBeenCalledWith(300);
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('429 when releaseClaim reports lost ownership: still rate-limits, delays and throws DelayedError', async () => {
+    const { processor, sm, queue } = await build();
+    sm.releaseClaim.mockResolvedValue(false);
+    processor.runImpl.mockRejectedValue(
+      Object.assign(new Error('too many requests'), { status: 429 }),
+    );
+    const job = stepJob();
+
+    await expect(processor.processStep(job)).rejects.toBeInstanceOf(
+      DelayedError,
+    );
+    expect(queue.rateLimit).toHaveBeenCalledWith(300);
+    expect(job.moveToDelayed).toHaveBeenCalledTimes(1);
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('429 when moveToDelayed fails: throws TransientError after rate-limiting, without fail()', async () => {
+    const { processor, sm, queue } = await build();
+    processor.runImpl.mockRejectedValue(
+      Object.assign(new Error('too many requests'), { status: 429 }),
+    );
+    const job = stepJob();
+    vi.mocked(job.moveToDelayed).mockRejectedValue(new Error('lock lost'));
+
+    await expect(processor.processStep(job)).rejects.toBeInstanceOf(
+      TransientError,
+    );
+    expect(queue.rateLimit).toHaveBeenCalledWith(300);
+    expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('non-429 http errors still go through fail()', async () => {
+    const { processor, sm, queue } = await build();
+    processor.runImpl.mockRejectedValue(
+      Object.assign(new Error('upstream'), { status: 503 }),
+    );
+
+    await expect(processor.processStep(stepJob())).rejects.toThrow('upstream');
+    expect(sm.releaseClaim).not.toHaveBeenCalled();
+    expect(queue.rateLimit).not.toHaveBeenCalled();
+    expect(sm.fail).toHaveBeenCalledTimes(1);
   });
 });

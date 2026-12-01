@@ -102,4 +102,45 @@ describe('applySimulation', () => {
       ),
     ).rejects.toBeInstanceOf(HangError);
   });
+
+  it('rate_limited: throws a 429-status error rateLimitedTimes times per counter key, then passes', async () => {
+    const options = simulate({ render: 'rate_limited', rateLimitedTimes: 2 });
+
+    await expect(
+      applySimulation(StepName.RENDER, options, 1, signal(), 'job-rl-1'),
+    ).rejects.toMatchObject({ status: 429 });
+    await expect(
+      applySimulation(StepName.RENDER, options, 1, signal(), 'job-rl-1'),
+    ).rejects.toMatchObject({ status: 429 });
+    await expect(
+      applySimulation(StepName.RENDER, options, 1, signal(), 'job-rl-1'),
+    ).resolves.toBeUndefined();
+    await expect(
+      applySimulation(StepName.RENDER, options, 1, signal(), 'job-rl-2'),
+    ).rejects.toMatchObject({ status: 429 });
+    await expect(
+      applySimulation(StepName.PLAN, options, 1, signal(), 'job-rl-1'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('slowMs: waits before applying the mode and rejects with AbortError when the signal aborts first', async () => {
+    const started = Date.now();
+    await expect(
+      applySimulation(StepName.PLAN, simulate({ slowMs: 60 }), 1, signal()),
+    ).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+
+    const controller = new AbortController();
+    const pending = applySimulation(
+      StepName.PLAN,
+      simulate({ plan: 'permanent', slowMs: 5_000 }),
+      1,
+      controller.signal,
+    );
+    const guarded = pending.catch(() => undefined);
+    await tick();
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await guarded;
+  });
 });

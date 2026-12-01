@@ -16,6 +16,10 @@ function httpStatusOf(err: object): number | undefined {
   return typeof statusCode === 'number' ? statusCode : undefined;
 }
 
+export function isRateLimited(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && httpStatusOf(err) === 429;
+}
+
 export function classifyFailure(err: unknown): FailureClass {
   if (typeof err !== 'object' || err === null) return FailureClass.TRANSIENT;
 

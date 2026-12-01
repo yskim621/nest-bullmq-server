@@ -704,4 +704,76 @@ describe('StepStateMachine (e2e)', () => {
       expect((await stepById(step.id)).status).toBe('DEAD_LETTER');
     });
   });
+
+  describe('releaseClaim / countActiveForTenant', () => {
+    it('releaseClaim rewinds a claimed step to QUEUED with attempt-1, deletes the attempt row and resyncs the job', async () => {
+      const { job, step, owner } = await createAndClaimFirst('release-1');
+      expect(step.attempt).toBe(1);
+      expect((await jobById(job.id)).status).toBe('RUNNING');
+
+      await expect(sm.releaseClaim(step.id, owner)).resolves.toBe(true);
+
+      const after = await stepById(step.id);
+      expect(after).toMatchObject({
+        status: 'QUEUED',
+        attempt: 0,
+        epoch: 1,
+        claimedBy: null,
+        claimedUntil: null,
+      });
+      expect(after.availableAt).not.toBeNull();
+      await expect(
+        prisma.stepAttempt.count({ where: { stepId: step.id } }),
+      ).resolves.toBe(0);
+      expect((await jobById(job.id)).status).toBe('QUEUED');
+
+      await expect(sm.releaseClaim(step.id, owner)).resolves.toBe(false);
+
+      const again = await claimOrThrow(step.id, 1);
+      expect(again.step.attempt).toBe(1);
+      expect(again.attemptsTotal).toBe(1);
+    });
+
+    it('releaseClaim returns false and changes nothing for a non-owner', async () => {
+      const { step } = await createAndClaimFirst('release-2');
+
+      await expect(
+        sm.releaseClaim(step.id, { workerId: OTHER_WORKER, attempt: 1 }),
+      ).resolves.toBe(false);
+      await expect(
+        sm.releaseClaim(step.id, { workerId: WORKER, attempt: 2 }),
+      ).resolves.toBe(false);
+
+      const after = await stepById(step.id);
+      expect(after).toMatchObject({
+        status: 'RUNNING',
+        attempt: 1,
+        claimedBy: WORKER,
+      });
+      await expect(
+        prisma.stepAttempt.count({ where: { stepId: step.id } }),
+      ).resolves.toBe(1);
+    });
+
+    it('countActiveForTenant counts RUNNING steps of other jobs in the same tenant only', async () => {
+      const a1 = await sm.createJob({ ...input('tenant-a1'), tenantId: 'a' });
+      const a2 = await sm.createJob({ ...input('tenant-a2'), tenantId: 'a' });
+      const a3 = await sm.createJob({ ...input('tenant-a3'), tenantId: 'a' });
+      const b1 = await sm.createJob({ ...input('tenant-b1'), tenantId: 'b' });
+      await claimOrThrow(a1.firstStep.id, 1);
+      const claimedA2 = await claimOrThrow(a2.firstStep.id, 1);
+      await claimOrThrow(b1.firstStep.id, 1);
+
+      await expect(sm.countActiveForTenant('a', a1.job.id)).resolves.toBe(1);
+      await expect(sm.countActiveForTenant('a', a3.job.id)).resolves.toBe(2);
+      await expect(sm.countActiveForTenant('b', b1.job.id)).resolves.toBe(0);
+      await expect(sm.countActiveForTenant('c', a1.job.id)).resolves.toBe(0);
+
+      await sm.releaseClaim(a2.firstStep.id, {
+        workerId: WORKER,
+        attempt: claimedA2.step.attempt,
+      });
+      await expect(sm.countActiveForTenant('a', a1.job.id)).resolves.toBe(0);
+    });
+  });
 });

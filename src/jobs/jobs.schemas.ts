@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { JobStatus } from '../generated/prisma/enums.js';
 
-const simulatedFailure = z.enum(['transient', 'permanent', 'hang']).optional();
+const simulatedFailure = z
+  .enum(['transient', 'permanent', 'hang', 'rate_limited'])
+  .optional();
 
 export const simulateSchema = z.object({
   analyze: simulatedFailure,
@@ -11,6 +13,8 @@ export const simulateSchema = z.object({
   publish: simulatedFailure,
   notify: simulatedFailure,
   transientFailures: z.number().int().min(1).default(1),
+  rateLimitedTimes: z.number().int().min(1).default(1),
+  slowMs: z.number().int().min(0).optional(),
   renderCallback: z.enum(['auto', 'never']).default('auto'),
   renderStatus: z.enum(['succeeded', 'failed', 'unknown']).default('unknown'),
 });

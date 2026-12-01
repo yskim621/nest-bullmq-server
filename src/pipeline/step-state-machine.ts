@@ -163,6 +163,38 @@ export class StepStateMachine {
     return affected > 0;
   }
 
+  releaseClaim(stepId: string, owner: StepOwner): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      const step = await tx.videoJobStep.findUnique({
+        where: { id: stepId },
+        select: { jobId: true, epoch: true },
+      });
+      if (!step) return false;
+      const affected = await tx.$executeRaw`
+        UPDATE video_job_steps
+        SET status = ${StepStatus.QUEUED}, attempt = attempt - 1, claimed_by = NULL, claimed_until = NULL,
+            available_at = NOW(3), updated_at = NOW(3)
+        WHERE ${this.ownedBy(stepId, owner)}`;
+      if (affected === 0) return false;
+      await tx.$executeRaw`
+        DELETE FROM step_attempts
+        WHERE step_id = ${stepId} AND epoch = ${step.epoch} AND attempt = ${owner.attempt}`;
+      await this.syncJob(tx, step.jobId);
+      return true;
+    }, TX_OPTIONS);
+  }
+
+  async countActiveForTenant(
+    tenantId: string,
+    excludeJobId: string,
+  ): Promise<number> {
+    const rows = await this.prisma.$queryRaw<Array<{ n: bigint }>>`
+      SELECT COUNT(*) AS n
+      FROM video_job_steps s JOIN video_jobs j ON j.id = s.job_id
+      WHERE j.tenant_id = ${tenantId} AND j.id <> ${excludeJobId} AND s.status = ${StepStatus.RUNNING}`;
+    return Number(rows[0].n);
+  }
+
   async isJobCancelled(jobId: string): Promise<boolean> {
     const job = await this.prisma.videoJob.findUnique({
       where: { id: jobId },

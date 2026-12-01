@@ -23,6 +23,7 @@ export class ReviewProcessor extends StepProcessorBase {
       ctx.simulate,
       ctx.attemptsTotal,
       ctx.signal,
+      ctx.job.id,
     );
     return { kind: 'completed', output: { skipped: true } };
   }

@@ -25,6 +25,7 @@ export class PlanProcessor extends StepProcessorBase {
       ctx.simulate,
       ctx.attemptsTotal,
       ctx.signal,
+      ctx.job.id,
     );
     return { kind: 'completed', output: { scenes: STUB_SCENES } };
   }
