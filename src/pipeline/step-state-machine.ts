@@ -14,6 +14,7 @@ import {
 } from '../generated/prisma/enums.js';
 import { deriveJobStatus } from '../jobs/job-status.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { STEP_COST_CENTS } from '../providers/costs.js';
 import { computeBackoffMs } from './backoff.js';
 import { STEP_ORDER, nextStep } from './step-order.js';
 import { NON_TERMINAL_STEP_STATUSES } from './transitions.js';
@@ -160,7 +161,13 @@ export class StepStateMachine {
         where: { id: stepId },
       });
       await tx.stepAttempt.create({
-        data: { stepId, attempt: step.attempt, epoch: step.epoch, workerId },
+        data: {
+          stepId,
+          attempt: step.attempt,
+          epoch: step.epoch,
+          workerId,
+          startedAt: step.startedAt ?? undefined,
+        },
       });
       const attemptsTotal = await tx.stepAttempt.count({ where: { stepId } });
       await this.syncJob(tx, step.jobId);
@@ -224,6 +231,7 @@ export class StepStateMachine {
     stepId: string,
     owner: StepOwner,
     output: Prisma.InputJsonValue,
+    costCents = 0,
   ): Promise<AdvanceResult | null> {
     return this.prisma.$transaction(async (tx) => {
       const affected = await tx.$executeRaw`
@@ -236,7 +244,13 @@ export class StepStateMachine {
       const step = await tx.videoJobStep.findUniqueOrThrow({
         where: { id: stepId },
       });
-      await this.finishAttempt(tx, step, AttemptOutcome.COMPLETED, null);
+      await this.finishAttempt(
+        tx,
+        step,
+        AttemptOutcome.COMPLETED,
+        null,
+        costCents,
+      );
       return this.advance(tx, step);
     }, TX_OPTIONS);
   }
@@ -413,7 +427,13 @@ export class StepStateMachine {
               finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
           WHERE id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
         if (affected === 0) return { result: { result: 'not_waiting' } };
-        await this.finishAttempt(tx, step, AttemptOutcome.COMPLETED, null);
+        await this.finishAttempt(
+          tx,
+          step,
+          AttemptOutcome.COMPLETED,
+          null,
+          STEP_COST_CENTS.RENDER,
+        );
         return {
           result: { result: 'applied', ...(await this.advance(tx, step)) },
         };
@@ -688,10 +708,11 @@ export class StepStateMachine {
     step: StepIdentity,
     outcome: AttemptOutcome | null,
     error: string | null,
+    costCents = 0,
   ): Promise<void> {
     await tx.$executeRaw`
       UPDATE step_attempts
-      SET finished_at = NOW(3), outcome = ${outcome}, error = ${error}
+      SET finished_at = NOW(3), outcome = ${outcome}, error = ${error}, cost_cents = ${costCents}
       WHERE step_id = ${step.id} AND epoch = ${step.epoch} AND attempt = ${step.attempt}`;
   }
 

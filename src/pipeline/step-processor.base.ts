@@ -26,7 +26,7 @@ export type StepContext = {
 };
 
 export type StepOutcome =
-  | { kind: 'completed'; output: Prisma.InputJsonValue }
+  | { kind: 'completed'; output: Prisma.InputJsonValue; costCents?: number }
   | { kind: 'waiting_review' }
   | {
       kind: 'waiting_callback';
@@ -227,6 +227,7 @@ export abstract class StepProcessorBase extends WorkerHost {
       stepId,
       owner,
       outcome.output,
+      outcome.costCents ?? 0,
     );
     if (!result) {
       this.logger.warn(`${tag} step ${stepId} lost ownership before COMPLETED`);

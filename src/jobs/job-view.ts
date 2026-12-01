@@ -39,6 +39,7 @@ export type JobView = {
   completedAt: Date | null;
   steps: StepView[];
   attempts: { total: number; lastOutcome: AttemptOutcome | null };
+  costCents: number;
 };
 
 export type DeadLetterView = {
@@ -90,6 +91,7 @@ export function toJobView(
       total: attempts.length,
       lastOutcome: attempts[0]?.outcome ?? null,
     },
+    costCents: attempts.reduce((sum, attempt) => sum + attempt.costCents, 0),
   };
 }
 

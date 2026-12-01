@@ -6,6 +6,7 @@ import { JobStatus, StepName } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { WEBHOOK_SENDER } from '../../providers/interfaces.js';
 import type { WebhookSender } from '../../providers/interfaces.js';
+import { STEP_COST_CENTS } from '../../providers/costs.js';
 import { applySimulation } from '../../providers/simulation.js';
 import { QUEUE_NAMES } from '../../queue/queue.constants.js';
 import { workerOptionsFor } from '../../queue/worker-options.js';
@@ -43,7 +44,11 @@ export class NotifyProcessor extends StepProcessorBase {
       ctx.job.id,
     );
     if (ctx.job.callbackUrl === null) {
-      return { kind: 'completed', output: { skipped: true } };
+      return {
+        kind: 'completed',
+        output: { skipped: true },
+        costCents: STEP_COST_CENTS[this.stepName],
+      };
     }
     await this.webhook.send(
       {
@@ -53,6 +58,10 @@ export class NotifyProcessor extends StepProcessorBase {
       },
       ctx.signal,
     );
-    return { kind: 'completed', output: { notified: ctx.job.callbackUrl } };
+    return {
+      kind: 'completed',
+      output: { notified: ctx.job.callbackUrl },
+      costCents: STEP_COST_CENTS[this.stepName],
+    };
   }
 }

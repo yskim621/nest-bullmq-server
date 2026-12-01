@@ -95,6 +95,7 @@ describe('ReviewProcessor.run', () => {
     await expect(processor.run(ctxFor(false))).resolves.toEqual({
       kind: 'completed',
       output: { skipped: true },
+      costCents: 0,
     });
   });
 

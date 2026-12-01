@@ -270,5 +270,6 @@ taskIssues: (사용 안 함)
 
 ## 결정 기록
 
+- 2026-12-01 Task 5: `step_attempts.started_at`을 클라이언트 `now()`가 아니라 claim CAS가 쓴 DB `NOW(3)` 값으로 기록. 이 호스트는 DB 시계가 앱보다 100~200ms 느려 짧은 단계의 평균 소요가 음수로 나왔다 — 시간은 전부 DB 시계라는 기존 규약에 맞춘 것.
 - 2026-12-01 Task 2: 429 되감기 뒤 `Worker.RateLimitError()` 대신 `job.moveToDelayed(now+RATE_LIMIT_PAUSE_MS, token)` + `DelayedError`. 실측: bullmq 6.7의 `moveJobFromActiveToWait`가 priority>0 잡을 `pushBackJobWithPriority`로 되돌릴 때 marker를 갱신하지 않아 워커가 `drainDelay`(5s)까지 깨어나지 않는다(이 레포의 단계 잡은 전부 priority를 가짐). `Queue.rateLimit`로 큐 전체 pause는 유지, attempts 미소모도 동일. 테넌트 공정성 e2e는 check-then-claim 레이스를 피하도록 A1 RUNNING 확인 뒤 A2·A3·B 동시 접수로 구성.
 - 2026-12-01 intent 수락, 테넌트 식별 = 본문 `tenantId`, HITL = PLAN 뒤 REVIEW 단계 + `reviewRequired`, in-place 브랜치 (사용자 선택); 알람 = `ALERT_WEBHOOK_URL`/로그 (에이전트 기본값)

@@ -6,6 +6,7 @@ import { StepName } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { LLM_ANALYZER } from '../../providers/interfaces.js';
 import type { LlmAnalyzer } from '../../providers/interfaces.js';
+import { STEP_COST_CENTS } from '../../providers/costs.js';
 import { applySimulation } from '../../providers/simulation.js';
 import { QUEUE_NAMES } from '../../queue/queue.constants.js';
 import { workerOptionsFor } from '../../queue/worker-options.js';
@@ -50,6 +51,10 @@ export class AnalyzeProcessor extends StepProcessorBase {
       },
       ctx.signal,
     );
-    return { kind: 'completed', output };
+    return {
+      kind: 'completed',
+      output,
+      costCents: STEP_COST_CENTS[this.stepName],
+    };
   }
 }

@@ -238,10 +238,23 @@ describe('StepProcessorBase.processStep', () => {
 
     await processor.processStep(stepJob());
 
-    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true });
+    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true }, 0);
     expect(dispatcher.enqueueStep).toHaveBeenCalledWith(next, 7);
     expect(order).toEqual(['complete', 'enqueue']);
     expect(sm.fail).not.toHaveBeenCalled();
+  });
+
+  it('passes the outcome costCents through to complete', async () => {
+    const { processor, sm } = await build();
+    processor.runImpl.mockResolvedValue({
+      kind: 'completed',
+      output: { ok: true },
+      costCents: 5,
+    });
+
+    await processor.processStep(stepJob());
+
+    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true }, 5);
   });
 
   it('does not enqueue anything when the job is completed (no next step)', async () => {

@@ -6,6 +6,7 @@ import { StepName } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { PUBLISH_PLATFORM } from '../../providers/interfaces.js';
 import type { PublishPlatform } from '../../providers/interfaces.js';
+import { STEP_COST_CENTS } from '../../providers/costs.js';
 import { applySimulation } from '../../providers/simulation.js';
 import { QUEUE_NAMES } from '../../queue/queue.constants.js';
 import { workerOptionsFor } from '../../queue/worker-options.js';
@@ -64,6 +65,7 @@ export class PublishProcessor extends StepProcessorBase {
     return {
       kind: 'completed',
       output: { platform: post.platform, platformPostId: post.platformPostId },
+      costCents: STEP_COST_CENTS[this.stepName],
     };
   }
 }

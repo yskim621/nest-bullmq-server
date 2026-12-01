@@ -223,7 +223,7 @@ describe('StepStateMachine (e2e)', () => {
         ),
       ).resolves.toBeNull();
 
-      const result = await sm.complete(step.id, owner, { frames: 10 });
+      const result = await sm.complete(step.id, owner, { frames: 10 }, 5);
       expect(result?.jobCompleted).toBe(false);
       expectNextStep(result?.next ?? null, 'PLAN', 1);
 
@@ -245,6 +245,7 @@ describe('StepStateMachine (e2e)', () => {
       expect(attempts).toHaveLength(1);
       expect(attempts[0].outcome).toBe('COMPLETED');
       expect(attempts[0].finishedAt).not.toBeNull();
+      expect(attempts[0].costCents).toBe(5);
 
       await expect(sm.complete(step.id, owner, {})).resolves.toBeNull();
     });
@@ -632,7 +633,9 @@ describe('StepStateMachine (e2e)', () => {
       const attempts = await prisma.stepAttempt.findMany({
         where: { stepId: step.id },
       });
-      expect(attempts.map((a) => a.outcome)).toEqual(['COMPLETED']);
+      expect(attempts.map((a) => [a.outcome, a.costCents])).toEqual([
+        ['COMPLETED', 20],
+      ]);
 
       await expect(
         sm.applyCallback('req-1', { status: 'succeeded' }),
