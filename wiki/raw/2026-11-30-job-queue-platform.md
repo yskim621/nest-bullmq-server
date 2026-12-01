@@ -448,5 +448,6 @@ taskIssues: (사용 안 함)
 ## 결정 기록
 
 - 2026-11-30 접근 A(RDB 정본 + BullMQ 전달), 정합 장치 A(단계 행 outbox + 재발행 스윕), 섹션 1~5 사용자 승인
+- 2026-12-01 DB 세션 타임존을 UTC로 고정(`PrismaMariaDb({ timezone: 'Z' })`). Task 4 실측: MySQL 세션 time_zone이 SYSTEM(KST)이면 `NOW(3)`로 쓴 `available_at`·`claimed_until`을 Prisma(어댑터가 DATETIME을 UTC로 읽음)로 읽을 때 9시간 어긋나고 `@default(now())` 컬럼과도 어긋난다. README 함정 절 대상
 - 2026-12-01 jobId 구분자를 `:`에서 `_`로 변경(Task 3 실측: bullmq 6.7 `Job.validateOptions`가 `:` 포함 custom jobId를 거부, 3토막 예외는 삭제 예고된 호환 경로). 단계 `<stepId>_<epoch>`, 콜백 `cb_<providerRequestId>`
 - 2026-12-01 설계 통합본 사용자 승인 (이전 세션 승인 질문이 네트워크 중단으로 유실되어 재확인). 브랜치 `feature/job-queue-platform`, in-place(빈 main이라 worktree 불가)

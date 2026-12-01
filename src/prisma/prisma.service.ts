@@ -14,6 +14,7 @@ function adapterFromUrl(databaseUrl: string): PrismaMariaDb {
     database: url.pathname.replace(/^\//, ''),
     connectionLimit: 10,
     allowPublicKeyRetrieval: true,
+    timezone: 'Z',
   });
 }
 

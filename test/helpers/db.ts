@@ -1,5 +1,5 @@
 import { getQueueToken } from '@nestjs/bullmq';
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, Provider } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { Queue } from 'bullmq';
 import { AppConfig } from '../../src/config/env.js';
@@ -35,10 +35,14 @@ export async function obliterateQueues(app: INestApplication): Promise<void> {
 
 export async function createTestApp(
   overrides: Partial<Record<keyof AppConfig, string>> = {},
+  extraProviders: Provider[] = [],
 ): Promise<INestApplication> {
   Object.assign(process.env, TEST_ENV_DEFAULTS, overrides);
   const { AppModule } = await import('../../src/app.module.js');
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  const moduleRef = await Test.createTestingModule({
+    imports: [AppModule],
+    providers: extraProviders,
+  }).compile();
   const app = moduleRef.createNestApplication();
   await app.init();
   return app;
