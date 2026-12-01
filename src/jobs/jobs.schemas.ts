@@ -6,6 +6,7 @@ const simulatedFailure = z.enum(['transient', 'permanent', 'hang']).optional();
 export const simulateSchema = z.object({
   analyze: simulatedFailure,
   plan: simulatedFailure,
+  review: simulatedFailure,
   render: simulatedFailure,
   publish: simulatedFailure,
   notify: simulatedFailure,
@@ -19,6 +20,8 @@ export type SimulateOptions = z.infer<typeof simulateSchema>;
 export const createJobSchema = z.object({
   sourceUrl: z.url(),
   title: z.string().min(1).max(256),
+  tenantId: z.string().min(1).max(64).default('default'),
+  reviewRequired: z.boolean().default(false),
   options: z.record(z.string(), z.json()).optional(),
   callbackUrl: z.url().optional(),
   priority: z.number().int().min(0).max(10).default(0),

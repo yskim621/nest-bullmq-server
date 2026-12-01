@@ -1,10 +1,12 @@
 import { STEP_ORDER, nextStep, queueNameOf } from './step-order.js';
 
 describe('STEP_ORDER', () => {
-  it('lists the five steps in pipeline order', () => {
+  it('lists the six steps in pipeline order', () => {
+    expect(STEP_ORDER).toHaveLength(6);
     expect(STEP_ORDER).toEqual([
       'ANALYZE',
       'PLAN',
+      'REVIEW',
       'RENDER',
       'PUBLISH',
       'NOTIFY',
@@ -15,7 +17,8 @@ describe('STEP_ORDER', () => {
 describe('nextStep', () => {
   it.each([
     ['ANALYZE', 'PLAN'],
-    ['PLAN', 'RENDER'],
+    ['PLAN', 'REVIEW'],
+    ['REVIEW', 'RENDER'],
     ['RENDER', 'PUBLISH'],
     ['PUBLISH', 'NOTIFY'],
   ] as const)('%s -> %s', (name, expected) => {
@@ -31,6 +34,7 @@ describe('queueNameOf', () => {
   it.each([
     ['ANALYZE', 'video-analyze'],
     ['PLAN', 'video-plan'],
+    ['REVIEW', 'video-review'],
     ['RENDER', 'video-render'],
     ['PUBLISH', 'video-publish'],
     ['NOTIFY', 'video-notify'],

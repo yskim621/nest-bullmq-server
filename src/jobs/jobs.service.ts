@@ -50,6 +50,8 @@ export class JobsService {
       created = await this.stateMachine.createJob({
         idempotencyKey,
         requestFingerprint: fingerprint,
+        tenantId: body.tenantId,
+        reviewRequired: body.reviewRequired,
         sourceUrl: body.sourceUrl,
         title: body.title,
         options: body.options ?? null,

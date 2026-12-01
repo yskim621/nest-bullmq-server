@@ -45,10 +45,11 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
       where: { jobId_name: { jobId, name } },
     });
 
-  it('registers the five step workers with the configured concurrency', async () => {
-    const [analyze, plan, render, publish, notify] = await Promise.all([
+  it('registers the six step workers with the configured concurrency', async () => {
+    const [analyze, plan, review, render, publish, notify] = await Promise.all([
       import('../src/pipeline/processors/analyze.processor.js'),
       import('../src/pipeline/processors/plan.processor.js'),
+      import('../src/pipeline/processors/review.processor.js'),
       import('../src/pipeline/processors/render.processor.js'),
       import('../src/pipeline/processors/publish.processor.js'),
       import('../src/pipeline/processors/notify.processor.js'),
@@ -56,12 +57,17 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
 
     expect(app.get(analyze.AnalyzeProcessor).worker.opts.concurrency).toBe(2);
     expect(app.get(plan.PlanProcessor).worker.opts.concurrency).toBe(2);
+    expect(app.get(review.ReviewProcessor).worker.opts.concurrency).toBe(4);
+    expect(app.get(review.ReviewProcessor).worker.opts.limiter).toEqual({
+      max: 50,
+      duration: 1000,
+    });
     expect(app.get(render.RenderProcessor).worker.opts.concurrency).toBe(8);
     expect(app.get(publish.PublishProcessor).worker.opts.concurrency).toBe(4);
     expect(app.get(notify.NotifyProcessor).worker.opts.concurrency).toBe(4);
   });
 
-  it('runs all five steps to COMPLETED through the auto render callback', async () => {
+  it('runs all six steps to COMPLETED through the auto render callback', async () => {
     const res = await post('happy-1', {
       ...body,
       simulate: { renderCallback: 'auto' },
@@ -84,6 +90,7 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
     expect(steps.map((s) => [s.name, s.status, s.attempt])).toEqual([
       ['ANALYZE', 'COMPLETED', 1],
       ['PLAN', 'COMPLETED', 1],
+      ['REVIEW', 'COMPLETED', 1],
       ['RENDER', 'COMPLETED', 1],
       ['PUBLISH', 'COMPLETED', 1],
       ['NOTIFY', 'COMPLETED', 1],
@@ -93,7 +100,8 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
       summary: 'stub summary',
     });
     expect(steps[1].output).toEqual({ scenes: expect.any(Number) });
-    const render = steps[2];
+    expect(steps[2].output).toEqual({ skipped: true });
+    const render = steps[3];
     expect(render.externalRequestId).toEqual(expect.any(String));
     expect(render.output).toEqual({
       outputUrl: `https://render.stub/${render.externalRequestId}.mp4`,
@@ -105,7 +113,7 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
       where: { step: { jobId } },
       orderBy: { startedAt: 'asc' },
     });
-    expect(attempts).toHaveLength(5);
+    expect(attempts).toHaveLength(6);
     expect(attempts.every((a) => a.outcome === 'COMPLETED')).toBe(true);
     expect(attempts.every((a) => a.finishedAt !== null)).toBe(true);
     expect(new Set(attempts.map((a) => a.workerId)).size).toBe(1);
@@ -124,6 +132,23 @@ describe('Pipeline happy path (e2e, APP_ROLE=all)', () => {
       `cb_${render.externalRequestId}`,
     );
     await expect(applyJob?.isCompleted()).resolves.toBe(true);
+
+    const view = await request(app.getHttpServer())
+      .get(`/jobs/${jobId}`)
+      .expect(200);
+    expect(view.body).toMatchObject({
+      status: 'COMPLETED',
+      tenantId: 'default',
+      reviewRequired: false,
+    });
+    expect(view.body.steps.map((s: { name: string }) => s.name)).toEqual([
+      'ANALYZE',
+      'PLAN',
+      'REVIEW',
+      'RENDER',
+      'PUBLISH',
+      'NOTIFY',
+    ]);
   });
 
   it('does not run a job that was cancelled before its step job was picked up', async () => {

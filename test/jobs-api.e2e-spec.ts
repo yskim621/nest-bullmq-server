@@ -63,6 +63,7 @@ describe('Jobs API (e2e)', () => {
       expect(steps.map((s) => [s.name, s.status])).toEqual([
         ['ANALYZE', 'QUEUED'],
         ['PLAN', 'PENDING'],
+        ['REVIEW', 'PENDING'],
         ['RENDER', 'PENDING'],
         ['PUBLISH', 'PENDING'],
         ['NOTIFY', 'PENDING'],
@@ -139,11 +140,13 @@ describe('Jobs API (e2e)', () => {
         title: 'My video',
         sourceUrl: 'https://example.com/video.mp4',
         callbackUrl: 'https://example.com/hook',
+        tenantId: 'default',
+        reviewRequired: false,
         completedAt: null,
         attempts: { total: 0, lastOutcome: null },
       });
       expect(typeof res.body.createdAt).toBe('string');
-      expect(res.body.steps).toHaveLength(5);
+      expect(res.body.steps).toHaveLength(6);
       expect(res.body.steps[0]).toEqual({
         id: expect.any(String),
         name: 'ANALYZE',

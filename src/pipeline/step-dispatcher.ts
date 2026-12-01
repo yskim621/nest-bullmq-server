@@ -21,6 +21,7 @@ export class StepDispatcher {
   constructor(
     @InjectQueue(QUEUE_NAMES.ANALYZE) analyze: Queue,
     @InjectQueue(QUEUE_NAMES.PLAN) plan: Queue,
+    @InjectQueue(QUEUE_NAMES.REVIEW) review: Queue,
     @InjectQueue(QUEUE_NAMES.RENDER) render: Queue,
     @InjectQueue(QUEUE_NAMES.PUBLISH) publish: Queue,
     @InjectQueue(QUEUE_NAMES.NOTIFY) notify: Queue,
@@ -29,6 +30,7 @@ export class StepDispatcher {
     this.queues = {
       [StepName.ANALYZE]: analyze,
       [StepName.PLAN]: plan,
+      [StepName.REVIEW]: review,
       [StepName.RENDER]: render,
       [StepName.PUBLISH]: publish,
       [StepName.NOTIFY]: notify,

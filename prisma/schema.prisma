@@ -10,6 +10,7 @@ datasource db {
 enum JobStatus {
   QUEUED
   RUNNING
+  WAITING_REVIEW
   COMPLETED
   DEAD_LETTER
   CANCELLED
@@ -18,6 +19,7 @@ enum JobStatus {
 enum StepName {
   ANALYZE
   PLAN
+  REVIEW
   RENDER
   PUBLISH
   NOTIFY
@@ -28,6 +30,7 @@ enum StepStatus {
   QUEUED
   RUNNING
   WAITING_CALLBACK
+  WAITING_REVIEW
   COMPLETED
   DEAD_LETTER
   CANCELLED
@@ -39,6 +42,12 @@ enum AttemptOutcome {
   HANG
   PERMANENT
   CANCELLED
+  RATE_LIMITED
+}
+
+enum ReviewDecisionKind {
+  APPROVED
+  REJECTED
 }
 
 enum FailureClass {
@@ -51,6 +60,8 @@ model VideoJob {
   id                 String    @id @default(uuid())
   idempotencyKey     String    @unique @map("idempotency_key") @db.VarChar(191)
   requestFingerprint String    @map("request_fingerprint") @db.Char(64)
+  tenantId           String    @default("default") @map("tenant_id") @db.VarChar(64)
+  reviewRequired     Boolean   @default(false) @map("review_required")
   status             JobStatus @default(QUEUED)
   currentStep        StepName? @map("current_step")
   priority           Int       @default(0)
@@ -64,10 +75,12 @@ model VideoJob {
   updatedAt          DateTime  @updatedAt @map("updated_at") @db.DateTime(3)
   completedAt        DateTime? @map("completed_at") @db.DateTime(3)
 
-  steps         VideoJobStep[]
-  platformPosts PlatformPost[]
+  steps           VideoJobStep[]
+  platformPosts   PlatformPost[]
+  reviewDecisions ReviewDecision[]
 
   @@index([status, createdAt])
+  @@index([tenantId, status])
   @@map("video_jobs")
 }
 
@@ -112,6 +125,7 @@ model StepAttempt {
   finishedAt DateTime?       @map("finished_at") @db.DateTime(3)
   outcome    AttemptOutcome?
   error      String?         @db.Text
+  costCents  Int             @default(0) @map("cost_cents")
 
   step VideoJobStep @relation(fields: [stepId], references: [id], onDelete: Cascade)
 
@@ -140,4 +154,19 @@ model PlatformPost {
 
   @@unique([jobId, platform])
   @@map("platform_posts")
+}
+
+model ReviewDecision {
+  id           String             @id @default(uuid())
+  jobId        String             @map("job_id")
+  decision     ReviewDecisionKind
+  plan         Json?
+  previousPlan Json?              @map("previous_plan")
+  note         String?            @db.VarChar(512)
+  createdAt    DateTime           @default(now()) @map("created_at") @db.DateTime(3)
+
+  job VideoJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId])
+  @@map("review_decisions")
 }

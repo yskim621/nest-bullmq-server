@@ -37,6 +37,8 @@ const job: VideoJob = {
   id: JOB_ID,
   idempotencyKey: 'key',
   requestFingerprint: 'f'.repeat(64),
+  tenantId: 'default',
+  reviewRequired: false,
   status: JobStatus.QUEUED,
   currentStep: StepName.ANALYZE,
   priority: 7,

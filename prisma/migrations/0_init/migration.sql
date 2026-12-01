@@ -3,8 +3,10 @@ CREATE TABLE `video_jobs` (
     `id` VARCHAR(191) NOT NULL,
     `idempotency_key` VARCHAR(191) NOT NULL,
     `request_fingerprint` CHAR(64) NOT NULL,
-    `status` ENUM('QUEUED', 'RUNNING', 'COMPLETED', 'DEAD_LETTER', 'CANCELLED') NOT NULL DEFAULT 'QUEUED',
-    `current_step` ENUM('ANALYZE', 'PLAN', 'RENDER', 'PUBLISH', 'NOTIFY') NULL,
+    `tenant_id` VARCHAR(64) NOT NULL DEFAULT 'default',
+    `review_required` BOOLEAN NOT NULL DEFAULT false,
+    `status` ENUM('QUEUED', 'RUNNING', 'WAITING_REVIEW', 'COMPLETED', 'DEAD_LETTER', 'CANCELLED') NOT NULL DEFAULT 'QUEUED',
+    `current_step` ENUM('ANALYZE', 'PLAN', 'REVIEW', 'RENDER', 'PUBLISH', 'NOTIFY') NULL,
     `priority` INTEGER NOT NULL DEFAULT 0,
     `source_url` VARCHAR(2048) NOT NULL,
     `title` VARCHAR(512) NOT NULL,
@@ -18,6 +20,7 @@ CREATE TABLE `video_jobs` (
 
     UNIQUE INDEX `video_jobs_idempotency_key_key`(`idempotency_key`),
     INDEX `video_jobs_status_created_at_idx`(`status`, `created_at`),
+    INDEX `video_jobs_tenant_id_status_idx`(`tenant_id`, `status`),
     PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
@@ -25,9 +28,9 @@ CREATE TABLE `video_jobs` (
 CREATE TABLE `video_job_steps` (
     `id` VARCHAR(191) NOT NULL,
     `job_id` VARCHAR(191) NOT NULL,
-    `name` ENUM('ANALYZE', 'PLAN', 'RENDER', 'PUBLISH', 'NOTIFY') NOT NULL,
+    `name` ENUM('ANALYZE', 'PLAN', 'REVIEW', 'RENDER', 'PUBLISH', 'NOTIFY') NOT NULL,
     `seq` INTEGER NOT NULL,
-    `status` ENUM('PENDING', 'QUEUED', 'RUNNING', 'WAITING_CALLBACK', 'COMPLETED', 'DEAD_LETTER', 'CANCELLED') NOT NULL DEFAULT 'PENDING',
+    `status` ENUM('PENDING', 'QUEUED', 'RUNNING', 'WAITING_CALLBACK', 'WAITING_REVIEW', 'COMPLETED', 'DEAD_LETTER', 'CANCELLED') NOT NULL DEFAULT 'PENDING',
     `attempt` INTEGER NOT NULL DEFAULT 0,
     `max_attempts` INTEGER NOT NULL,
     `epoch` INTEGER NOT NULL DEFAULT 1,
@@ -59,8 +62,9 @@ CREATE TABLE `step_attempts` (
     `worker_id` VARCHAR(191) NOT NULL,
     `started_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     `finished_at` DATETIME(3) NULL,
-    `outcome` ENUM('COMPLETED', 'TRANSIENT', 'HANG', 'PERMANENT', 'CANCELLED') NULL,
+    `outcome` ENUM('COMPLETED', 'TRANSIENT', 'HANG', 'PERMANENT', 'CANCELLED', 'RATE_LIMITED') NULL,
     `error` TEXT NULL,
+    `cost_cents` INTEGER NOT NULL DEFAULT 0,
 
     INDEX `step_attempts_step_id_idx`(`step_id`),
     PRIMARY KEY (`id`)
@@ -91,6 +95,20 @@ CREATE TABLE `platform_posts` (
     PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
+-- CreateTable
+CREATE TABLE `review_decisions` (
+    `id` VARCHAR(191) NOT NULL,
+    `job_id` VARCHAR(191) NOT NULL,
+    `decision` ENUM('APPROVED', 'REJECTED') NOT NULL,
+    `plan` JSON NULL,
+    `previous_plan` JSON NULL,
+    `note` VARCHAR(512) NULL,
+    `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+
+    INDEX `review_decisions_job_id_idx`(`job_id`),
+    PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
 -- AddForeignKey
 ALTER TABLE `video_job_steps` ADD CONSTRAINT `video_job_steps_job_id_fkey` FOREIGN KEY (`job_id`) REFERENCES `video_jobs`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 
@@ -99,4 +117,7 @@ ALTER TABLE `step_attempts` ADD CONSTRAINT `step_attempts_step_id_fkey` FOREIGN 
 
 -- AddForeignKey
 ALTER TABLE `platform_posts` ADD CONSTRAINT `platform_posts_job_id_fkey` FOREIGN KEY (`job_id`) REFERENCES `video_jobs`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE `review_decisions` ADD CONSTRAINT `review_decisions_job_id_fkey` FOREIGN KEY (`job_id`) REFERENCES `video_jobs`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 

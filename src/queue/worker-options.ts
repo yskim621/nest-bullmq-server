@@ -5,9 +5,17 @@ import { computeBackoffMs } from '../pipeline/backoff.js';
 export function workerOptionsFor(
   step: StepName,
   cfg: AppConfig,
-): { concurrency: number; settings: { backoffStrategy: (attemptsMade: number) => number } } {
+): {
+  concurrency: number;
+  limiter: { max: number; duration: number };
+  settings: { backoffStrategy: (attemptsMade: number) => number };
+} {
   return {
     concurrency: cfg[`CONCURRENCY_${step}`],
+    limiter: {
+      max: cfg[`RATE_LIMIT_${step}_MAX`],
+      duration: cfg[`RATE_LIMIT_${step}_DURATION_MS`],
+    },
     settings: {
       backoffStrategy: (attemptsMade) =>
         Math.floor(

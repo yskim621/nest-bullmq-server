@@ -48,6 +48,15 @@ describe('applySimulation', () => {
     ).resolves.toBeUndefined();
   });
 
+  it('review: honours the review key', async () => {
+    await expect(
+      applySimulation(StepName.REVIEW, simulate({ review: 'permanent' }), 1, signal()),
+    ).rejects.toBeInstanceOf(PermanentError);
+    await expect(
+      applySimulation(StepName.REVIEW, simulate({ plan: 'permanent' }), 1, signal()),
+    ).resolves.toBeUndefined();
+  });
+
   it('permanent: always throws PermanentError', async () => {
     const options = simulate({ publish: 'permanent' });
 

@@ -135,10 +135,11 @@ export class MaintenanceService {
   }
 
   async stats(): Promise<PlatformStats> {
-    const [analyze, plan, render, publish, notify, maintenance, [db]] =
+    const [analyze, plan, review, render, publish, notify, maintenance, [db]] =
       await Promise.all([
         countsOf(this.dispatcher.queueOf(StepName.ANALYZE)),
         countsOf(this.dispatcher.queueOf(StepName.PLAN)),
+        countsOf(this.dispatcher.queueOf(StepName.REVIEW)),
         countsOf(this.dispatcher.queueOf(StepName.RENDER)),
         countsOf(this.dispatcher.queueOf(StepName.PUBLISH)),
         countsOf(this.dispatcher.queueOf(StepName.NOTIFY)),
@@ -154,6 +155,7 @@ export class MaintenanceService {
       queues: {
         [QUEUE_NAMES.ANALYZE]: analyze,
         [QUEUE_NAMES.PLAN]: plan,
+        [QUEUE_NAMES.REVIEW]: review,
         [QUEUE_NAMES.RENDER]: render,
         [QUEUE_NAMES.PUBLISH]: publish,
         [QUEUE_NAMES.NOTIFY]: notify,

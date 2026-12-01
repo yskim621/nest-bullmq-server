@@ -33,6 +33,8 @@ export type JobView = {
   title: string;
   sourceUrl: string;
   callbackUrl: string | null;
+  tenantId: string;
+  reviewRequired: boolean;
   createdAt: Date;
   completedAt: Date | null;
   steps: StepView[];
@@ -79,6 +81,8 @@ export function toJobView(
     title: job.title,
     sourceUrl: job.sourceUrl,
     callbackUrl: job.callbackUrl,
+    tenantId: job.tenantId,
+    reviewRequired: job.reviewRequired,
     createdAt: job.createdAt,
     completedAt: job.completedAt,
     steps: job.steps.map(toStepView),

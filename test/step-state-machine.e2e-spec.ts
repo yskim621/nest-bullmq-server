@@ -15,6 +15,8 @@ const OTHER_WORKER = 'worker-b';
 const input = (key: string): CreateJobInput => ({
   idempotencyKey: key,
   requestFingerprint: 'f'.repeat(64),
+  tenantId: 'default',
+  reviewRequired: false,
   sourceUrl: 'https://example.com/video.mp4',
   title: 'title',
   options: { quality: 'high' },
@@ -97,7 +99,7 @@ describe('StepStateMachine (e2e)', () => {
   };
 
   describe('createJob', () => {
-    it('creates the job with five steps, ANALYZE QUEUED and the rest PENDING', async () => {
+    it('creates the job with six steps, ANALYZE QUEUED and the rest PENDING', async () => {
       const before = Date.now();
       const { job, firstStep } = await sm.createJob(input('create-1'));
 
@@ -108,6 +110,7 @@ describe('StepStateMachine (e2e)', () => {
       expect(steps.map((s) => s.name)).toEqual(STEP_ORDER);
       expect(steps.map((s) => s.status)).toEqual([
         'QUEUED',
+        'PENDING',
         'PENDING',
         'PENDING',
         'PENDING',
@@ -470,6 +473,7 @@ describe('StepStateMachine (e2e)', () => {
       });
       expect(steps.map((s) => s.status)).toEqual([
         'DEAD_LETTER',
+        'CANCELLED',
         'CANCELLED',
         'CANCELLED',
         'CANCELLED',

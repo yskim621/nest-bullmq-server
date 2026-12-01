@@ -96,6 +96,8 @@ describe('Maintenance sweeps (e2e, APP_ROLE=all)', () => {
       const { job, firstStep } = await sm.createJob({
         idempotencyKey: 'reconcile-1',
         requestFingerprint: 'r'.repeat(64),
+        tenantId: 'default',
+        reviewRequired: false,
         sourceUrl: body.sourceUrl,
         title: body.title,
         options: null,
@@ -217,7 +219,7 @@ describe('Maintenance sweeps (e2e, APP_ROLE=all)', () => {
       expect((await jobById(deadId)).status).toBe('DEAD_LETTER');
       await expect(
         prisma.videoJobStep.count({ where: { jobId: deadId } }),
-      ).resolves.toBe(5);
+      ).resolves.toBe(6);
     });
   });
 });

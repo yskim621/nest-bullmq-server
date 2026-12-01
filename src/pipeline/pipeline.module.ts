@@ -7,11 +7,13 @@ import { NotifyProcessor } from './processors/notify.processor.js';
 import { PlanProcessor } from './processors/plan.processor.js';
 import { PublishProcessor } from './processors/publish.processor.js';
 import { RenderProcessor } from './processors/render.processor.js';
+import { ReviewProcessor } from './processors/review.processor.js';
 import { StepStateMachine } from './step-state-machine.js';
 
 const STEP_PROCESSORS = [
   AnalyzeProcessor,
   PlanProcessor,
+  ReviewProcessor,
   RenderProcessor,
   PublishProcessor,
   NotifyProcessor,

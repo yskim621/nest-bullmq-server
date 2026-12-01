@@ -195,6 +195,7 @@ describe('Dead letters API (e2e, APP_ROLE=all)', () => {
     ).toEqual([
       ['ANALYZE', 'COMPLETED'],
       ['PLAN', 'DEAD_LETTER'],
+      ['REVIEW', 'CANCELLED'],
       ['RENDER', 'CANCELLED'],
       ['PUBLISH', 'CANCELLED'],
       ['NOTIFY', 'CANCELLED'],

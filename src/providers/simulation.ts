@@ -6,11 +6,18 @@ import {
   TransientError,
 } from '../pipeline/errors.js';
 
-type SimulatedStepKey = 'analyze' | 'plan' | 'render' | 'publish' | 'notify';
+type SimulatedStepKey =
+  | 'analyze'
+  | 'plan'
+  | 'review'
+  | 'render'
+  | 'publish'
+  | 'notify';
 
 const SIMULATE_KEY: Record<StepName, SimulatedStepKey> = {
   [StepName.ANALYZE]: 'analyze',
   [StepName.PLAN]: 'plan',
+  [StepName.REVIEW]: 'review',
   [StepName.RENDER]: 'render',
   [StepName.PUBLISH]: 'publish',
   [StepName.NOTIFY]: 'notify',

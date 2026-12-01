@@ -27,6 +27,8 @@ export type NextStep = {
 export type CreateJobInput = {
   idempotencyKey: string;
   requestFingerprint: string;
+  tenantId: string;
+  reviewRequired: boolean;
   sourceUrl: string;
   title: string;
   options: Prisma.InputJsonValue | null;
@@ -83,6 +85,8 @@ export class StepStateMachine {
         data: {
           idempotencyKey: input.idempotencyKey,
           requestFingerprint: input.requestFingerprint,
+          tenantId: input.tenantId,
+          reviewRequired: input.reviewRequired,
           sourceUrl: input.sourceUrl,
           title: input.title,
           options: input.options ?? Prisma.DbNull,

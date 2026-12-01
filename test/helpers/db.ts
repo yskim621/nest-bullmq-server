@@ -16,9 +16,12 @@ const TEST_ENV_DEFAULTS: Partial<Record<keyof AppConfig, string>> = {
   RECONCILE_INTERVAL_MS: '500',
   BACKOFF_BASE_MS: '50',
   BACKOFF_MAX_MS: '200',
+  TENANT_DEFER_MS: '200',
+  RATE_LIMIT_PAUSE_MS: '300',
 };
 
 export async function truncateAll(prisma: PrismaService): Promise<void> {
+  await prisma.reviewDecision.deleteMany();
   await prisma.platformPost.deleteMany();
   await prisma.callbackEvent.deleteMany();
   await prisma.stepAttempt.deleteMany();

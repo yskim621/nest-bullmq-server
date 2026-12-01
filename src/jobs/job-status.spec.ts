@@ -23,6 +23,12 @@ describe('deriveJobStatus', () => {
     );
   });
 
+  it('WAITING_REVIEW when a step is waiting for review', () => {
+    expect(
+      deriveJobStatus(steps('COMPLETED', 'WAITING_REVIEW', 'PENDING'), false),
+    ).toBe('WAITING_REVIEW');
+  });
+
   it.each(['RUNNING', 'WAITING_CALLBACK'] as const)(
     'RUNNING when a step is %s',
     (status) => {
@@ -41,6 +47,21 @@ describe('deriveJobStatus', () => {
     expect(deriveJobStatus(steps('RUNNING', 'DEAD_LETTER'), true)).toBe(
       'DEAD_LETTER',
     );
+  });
+
+  it('prefers DEAD_LETTER and CANCELLED over WAITING_REVIEW', () => {
+    expect(deriveJobStatus(steps('WAITING_REVIEW', 'DEAD_LETTER'), false)).toBe(
+      'DEAD_LETTER',
+    );
+    expect(deriveJobStatus(steps('WAITING_REVIEW', 'PENDING'), true)).toBe(
+      'CANCELLED',
+    );
+  });
+
+  it('prefers WAITING_REVIEW over RUNNING', () => {
+    expect(
+      deriveJobStatus(steps('RUNNING', 'WAITING_REVIEW', 'PENDING'), false),
+    ).toBe('WAITING_REVIEW');
   });
 
   it('prefers CANCELLED over COMPLETED', () => {

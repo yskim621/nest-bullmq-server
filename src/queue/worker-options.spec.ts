@@ -8,12 +8,30 @@ const cfg = loadConfig({
   CONCURRENCY_RENDER: '3',
   BACKOFF_BASE_MS: '1000',
   BACKOFF_MAX_MS: '2500',
+  RATE_LIMIT_RENDER_MAX: '7',
+  RATE_LIMIT_RENDER_DURATION_MS: '2000',
 });
 
 describe('workerOptionsFor', () => {
   it('uses the per-step concurrency', () => {
     expect(workerOptionsFor(StepName.RENDER, cfg).concurrency).toBe(3);
     expect(workerOptionsFor(StepName.ANALYZE, cfg).concurrency).toBe(2);
+    expect(workerOptionsFor(StepName.REVIEW, cfg).concurrency).toBe(4);
+  });
+
+  it('uses the per-step rate limiter', () => {
+    expect(workerOptionsFor(StepName.RENDER, cfg).limiter).toEqual({
+      max: 7,
+      duration: 2000,
+    });
+    expect(workerOptionsFor(StepName.REVIEW, cfg).limiter).toEqual({
+      max: cfg.RATE_LIMIT_REVIEW_MAX,
+      duration: cfg.RATE_LIMIT_REVIEW_DURATION_MS,
+    });
+    expect(workerOptionsFor(StepName.ANALYZE, cfg).limiter).toEqual({
+      max: 10,
+      duration: 1000,
+    });
   });
 
   it('backoffStrategy returns an integer within [0, cap]', () => {

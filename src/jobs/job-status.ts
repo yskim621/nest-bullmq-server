@@ -17,6 +17,8 @@ export function deriveJobStatus(
     steps.every((step) => step.status === StepStatus.COMPLETED)
   )
     return JobStatus.COMPLETED;
+  if (steps.some((step) => step.status === StepStatus.WAITING_REVIEW))
+    return JobStatus.WAITING_REVIEW;
   if (steps.some((step) => ACTIVE_STEP_STATUSES.has(step.status)))
     return JobStatus.RUNNING;
   return JobStatus.QUEUED;

@@ -67,6 +67,7 @@ describe('Cancel while running (e2e, APP_ROLE=all; QUEUED cancel with Redis job 
     ).toEqual([
       ['ANALYZE', 'CANCELLED'],
       ['PLAN', 'CANCELLED'],
+      ['REVIEW', 'CANCELLED'],
       ['RENDER', 'CANCELLED'],
       ['PUBLISH', 'CANCELLED'],
       ['NOTIFY', 'CANCELLED'],

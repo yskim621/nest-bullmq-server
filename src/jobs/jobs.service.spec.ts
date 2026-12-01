@@ -42,6 +42,8 @@ const jobRow = {
   id: JOB_ID,
   idempotencyKey: 'k',
   requestFingerprint: 'f',
+  tenantId: 'default',
+  reviewRequired: false,
   status: 'CANCELLED',
   currentStep: StepName.PLAN,
   priority: 3,
