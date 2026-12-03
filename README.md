@@ -397,7 +397,7 @@ stateDiagram-v2
 | --- | --- | --- |
 | `PORT` | 3200 | HTTP 포트 |
 | `DATABASE_URL` | (필수) | `mysql://USER:PASSWORD@HOST:PORT/DB`. `PrismaService`가 URL을 풀어 MariaDB 어댑터에 넘긴다 |
-| `REDIS_HOST` / `REDIS_PORT` | 127.0.0.1 / 6379 | BullMQ 연결 |
+| `REDIS_HOST` / `REDIS_PORT` | 127.0.0.1 / 6379 | BullMQ 연결. `.env.example`은 compose 컨테이너 포트 6380 |
 | `QUEUE_PREFIX` | nq | Redis 키 prefix. e2e는 `nq-test` |
 | `APP_ROLE` | all | `api`(처리기 없음) / `worker` / `all`(둘은 같음) |
 | `WORKER_ID` | `<hostname>:<pid>` | `claimed_by`·`step_attempts.worker_id`에 기록 |
@@ -419,17 +419,14 @@ stateDiagram-v2
 
 ## 12. 로컬 실행과 테스트
 
-전제: Node 24, MySQL 8(작성 환경은 Windows 호스트의 MySQL 8.4를 WSL2에서 접속), Redis. WSL에 docker·mysqld가 없다는 전제로 호스트 MySQL을 쓴다.
+전제: Node 24, Docker. MySQL 8.4와 Redis 8은 `docker-compose.yml`로 띄우며 호스트 3308·6380 포트로 노출한다(기본 포트 3306·6379는 호스트에 이미 있는 MySQL·Redis와 겹치지 않게 비워 둔다).
 
 ```bash
-# 1. DB·계정 — 템플릿을 복사해 계정명·비밀번호(CHANGE_ME)를 바꾼 뒤 root로 실행 (*.local.sql은 gitignore)
-cp scripts/mysql-setup.sql scripts/mysql-setup.local.sql
-#    Windows:  mysql -u root -p < scripts\mysql-setup.local.sql
-#    (DB nest_queue, 계정 'queue'@'172.31.%' — WSL2 → 호스트 접속 대역)
+# 1. MySQL·Redis — 컨테이너 기동 (DB nest_queue, 계정 queue/queue, utf8mb4_unicode_ci; Redis는 appendonly. 데이터는 named volume mysql-data·redis-data)
+docker compose up -d --wait
 
-# 2. .env — 예시를 복사하고 DATABASE_URL의 비밀번호·호스트를 맞춘다
+# 2. .env — 예시를 복사한다. DATABASE_URL·REDIS_PORT 기본값이 위 컨테이너(127.0.0.1:3308, 127.0.0.1:6380)를 가리킨다
 cp .env.example .env
-#    WSL2에서 Windows 호스트 IP:  ip route | awk '/default/ {print $3}'
 
 # 3. 설치·스키마 반영·기동
 npm install
