@@ -40,7 +40,9 @@ async function build() {
     requeueWaitingCallback: vi.fn(),
     applyCallback: vi.fn(),
   };
-  const renderer = { getStatus: vi.fn().mockResolvedValue('unknown') };
+  const renderer = {
+    getStatus: vi.fn().mockResolvedValue({ status: 'unknown' }),
+  };
   const moduleRef = await Test.createTestingModule({
     providers: [
       MaintenanceService,
@@ -141,10 +143,13 @@ describe('MaintenanceService.recoverStaleLeases', () => {
 describe('MaintenanceService.resolveCallbackTimeouts', () => {
   const row = { id: 'step-render', jobId: 'job-1', externalRequestId: 'req-9' };
 
-  it('applies a succeeded callback with the stub output url and enqueues the next step', async () => {
+  it('applies a succeeded callback with the provider output url and enqueues the next step', async () => {
     const { service, prisma, sm, renderer, dispatcher } = await build();
     prisma.$queryRaw.mockResolvedValue([row]);
-    renderer.getStatus.mockResolvedValue('succeeded');
+    renderer.getStatus.mockResolvedValue({
+      status: 'succeeded',
+      outputUrl: 'https://render.example/req-9.mp4',
+    });
     sm.applyCallback.mockResolvedValue({
       result: 'applied',
       next,
@@ -156,7 +161,7 @@ describe('MaintenanceService.resolveCallbackTimeouts', () => {
     expect(renderer.getStatus).toHaveBeenCalledWith('req-9');
     expect(sm.applyCallback).toHaveBeenCalledWith('req-9', {
       status: 'succeeded',
-      outputUrl: 'https://render.stub/req-9.mp4',
+      outputUrl: 'https://render.example/req-9.mp4',
     });
     expect(sm.requeueWaitingCallback).not.toHaveBeenCalled();
     expect(dispatcher.enqueueStep).toHaveBeenCalledWith(next, next.priority);
@@ -165,7 +170,10 @@ describe('MaintenanceService.resolveCallbackTimeouts', () => {
   it('applies a failed callback with the provider failure error and enqueues nothing', async () => {
     const { service, prisma, sm, renderer, dispatcher } = await build();
     prisma.$queryRaw.mockResolvedValue([row]);
-    renderer.getStatus.mockResolvedValue('failed');
+    renderer.getStatus.mockResolvedValue({
+      status: 'failed',
+      error: 'provider reported failure',
+    });
     sm.applyCallback.mockResolvedValue({
       result: 'applied',
       next: null,
@@ -184,7 +192,7 @@ describe('MaintenanceService.resolveCallbackTimeouts', () => {
   it('requeues the waiting step when the provider status is unknown and enqueues the new epoch', async () => {
     const { service, prisma, sm, renderer, dispatcher } = await build();
     prisma.$queryRaw.mockResolvedValue([row]);
-    renderer.getStatus.mockResolvedValue('unknown');
+    renderer.getStatus.mockResolvedValue({ status: 'unknown' });
     const requeued: NextStep = {
       id: 'step-render',
       jobId: 'job-1',
@@ -204,7 +212,10 @@ describe('MaintenanceService.resolveCallbackTimeouts', () => {
   it('does not count a row whose callback was applied by someone else in the meantime', async () => {
     const { service, prisma, sm, renderer } = await build();
     prisma.$queryRaw.mockResolvedValue([row]);
-    renderer.getStatus.mockResolvedValue('succeeded');
+    renderer.getStatus.mockResolvedValue({
+      status: 'succeeded',
+      outputUrl: 'https://render.example/req-9.mp4',
+    });
     sm.applyCallback.mockResolvedValue({ result: 'not_waiting' });
 
     await expect(service.resolveCallbackTimeouts()).resolves.toBe(0);

@@ -68,6 +68,18 @@ describe('StepDispatcher', () => {
     expect(queues[QUEUE_NAMES.ANALYZE].add).not.toHaveBeenCalled();
   });
 
+  it('enqueueCallbackApply adds an apply-callback job on the render queue with the cb_ jobId', async () => {
+    const { dispatcher, queues } = await buildDispatcher();
+
+    await dispatcher.enqueueCallbackApply('req-1');
+
+    expect(queues[QUEUE_NAMES.RENDER].add).toHaveBeenCalledWith(
+      'apply-callback',
+      { providerRequestId: 'req-1' },
+      { jobId: 'cb_req-1', attempts: 7, backoff: { type: 'custom' } },
+    );
+  });
+
   it('enqueueStep resolves when add rejects', async () => {
     const { dispatcher, queues } = await buildDispatcher();
     queues[QUEUE_NAMES.PLAN].add.mockRejectedValueOnce(new Error('redis down'));
@@ -77,6 +89,17 @@ describe('StepDispatcher', () => {
         { id: 'step-2', jobId: 'job-2', name: StepName.PLAN, epoch: 1 },
         1,
       ),
+    ).resolves.toBeUndefined();
+  });
+
+  it('enqueueCallbackApply resolves when add rejects', async () => {
+    const { dispatcher, queues } = await buildDispatcher();
+    queues[QUEUE_NAMES.RENDER].add.mockRejectedValueOnce(
+      new Error('redis down'),
+    );
+
+    await expect(
+      dispatcher.enqueueCallbackApply('req-2'),
     ).resolves.toBeUndefined();
   });
 

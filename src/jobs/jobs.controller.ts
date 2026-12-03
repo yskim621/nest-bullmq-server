@@ -1,22 +1,18 @@
 import {
-  BadRequestException,
   Body,
-  ConflictException,
   Controller,
   Get,
-  Headers,
   HttpCode,
   HttpStatus,
-  NotFoundException,
   Param,
   Post,
   Query,
   Res,
   StandardSchemaValidationPipe,
-  UnprocessableEntityException,
   UsePipes,
 } from '@nestjs/common';
 import type { Response } from 'express';
+import { IdempotencyKey } from '../common/http/idempotency-key.decorator.js';
 import { JobView } from './job-view.js';
 import type {
   CreateJobDto,
@@ -25,7 +21,6 @@ import type {
 } from './jobs.schemas.js';
 import {
   createJobSchema,
-  idempotencyKeySchema,
   listJobsQuerySchema,
   reviewDecisionSchema,
 } from './jobs.schemas.js';
@@ -49,26 +44,15 @@ export class JobsController {
 
   @Post()
   async submit(
-    @Headers('idempotency-key') idempotencyKeyHeader: unknown,
+    @IdempotencyKey() idempotencyKey: string,
     @Body({ schema: createJobSchema }) body: CreateJobDto,
     @Res({ passthrough: true }) res: Response,
   ): Promise<SubmitResponse> {
-    const key = idempotencyKeySchema.safeParse(idempotencyKeyHeader);
-    if (!key.success) {
-      throw new BadRequestException(
-        'Idempotency-Key header is required (1-128 characters)',
-      );
-    }
     const result = await this.jobs.submit(
-      key.data,
+      idempotencyKey,
       body,
       requestFingerprint('POST', '/jobs', body),
     );
-    if (result.kind === 'conflict') {
-      throw new UnprocessableEntityException(
-        'Idempotency-Key was already used with a different request body',
-      );
-    }
     if (result.kind === 'replayed') {
       res.status(HttpStatus.OK).setHeader('Idempotent-Replayed', 'true');
     } else {
@@ -91,33 +75,22 @@ export class JobsController {
     @Res({ passthrough: true }) res: Response,
   ): Promise<JobView> {
     const job = await this.jobs.get(id);
-    if (!job) throw new NotFoundException(`Job ${id} not found`);
     res.setHeader('X-Correlation-Id', job.id);
     return job;
   }
 
   @Post(':id/cancel')
   @HttpCode(HttpStatus.OK)
-  async cancel(@Param('id') id: string): Promise<JobView> {
-    const result = await this.jobs.cancel(id);
-    if (result === null) throw new NotFoundException(`Job ${id} not found`);
-    if (result === 'terminal') {
-      throw new ConflictException(`Job ${id} is already in a terminal state`);
-    }
-    return result;
+  cancel(@Param('id') id: string): Promise<JobView> {
+    return this.jobs.cancel(id);
   }
 
   @Post(':id/review')
   @HttpCode(HttpStatus.OK)
-  async review(
+  review(
     @Param('id') id: string,
     @Body({ schema: reviewDecisionSchema }) body: ReviewDecisionDto,
   ): Promise<JobView> {
-    const result = await this.jobs.review(id, body);
-    if (result === null) throw new NotFoundException(`Job ${id} not found`);
-    if (result === 'not_waiting') {
-      throw new ConflictException(`Job ${id} is not waiting for review`);
-    }
-    return result;
+    return this.jobs.review(id, body);
   }
 }

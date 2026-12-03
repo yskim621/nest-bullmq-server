@@ -15,6 +15,7 @@ import {
   StepStatus,
 } from '../../generated/prisma/enums.js';
 import { StepContext } from '../step-processor.base.js';
+import { StepProcessorDeps } from '../step-processor.deps.js';
 import { RenderJob, RenderProcessor } from './render.processor.js';
 
 vi.hoisted(() => {
@@ -84,6 +85,7 @@ async function build() {
   const moduleRef = await Test.createTestingModule({
     providers: [
       RenderProcessor,
+      StepProcessorDeps,
       { provide: PrismaService, useValue: { videoJobStep: { findUnique } } },
       {
         provide: StepStateMachine,

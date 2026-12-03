@@ -16,6 +16,11 @@ export interface LlmAnalyzer {
 
 export type RenderStatus = 'succeeded' | 'failed' | 'unknown';
 
+export type RenderResult =
+  | { status: 'succeeded'; outputUrl: string }
+  | { status: 'failed'; error: string }
+  | { status: 'unknown' };
+
 export interface RenderProvider {
   submit(
     input: {
@@ -27,7 +32,7 @@ export interface RenderProvider {
     },
     signal: AbortSignal,
   ): Promise<void>;
-  getStatus(requestId: string): Promise<RenderStatus>;
+  getStatus(requestId: string): Promise<RenderResult>;
 }
 
 export interface PublishPlatform {

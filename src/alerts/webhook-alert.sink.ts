@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { messageOf } from '../common/error-message.js';
 import type { AlertSink, DeadLetterAlert } from './alert.types.js';
 import { formatDeadLetterAlert } from './alert.types.js';
 
@@ -22,7 +23,7 @@ export class WebhookAlertSink implements AlertSink {
       }
     } catch (error) {
       this.logger.error(
-        `alert webhook failed for job ${event.jobId}: ${error instanceof Error ? error.message : String(error)}`,
+        `alert webhook failed for job ${event.jobId}: ${messageOf(error)}`,
       );
     }
   }

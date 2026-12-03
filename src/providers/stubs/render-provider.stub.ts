@@ -1,14 +1,20 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
+import { messageOf } from '../../common/error-message.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { SimulateOptions } from '../../jobs/jobs.schemas.js';
 import { RENDER_CALLBACK_SINK } from '../interfaces.js';
 import type {
   RenderCallbackSink,
   RenderProvider,
+  RenderResult,
   RenderStatus,
 } from '../interfaces.js';
 
 const AUTO_CALLBACK_DELAY_MS = 200;
+
+function outputUrlOf(requestId: string): string {
+  return `https://render.stub/${requestId}.mp4`;
+}
 
 @Injectable()
 export class StubRenderProvider implements RenderProvider {
@@ -43,18 +49,26 @@ export class StubRenderProvider implements RenderProvider {
           .receive({
             providerRequestId: requestId,
             status: 'succeeded',
-            outputUrl: `https://render.stub/${requestId}.mp4`,
+            outputUrl: outputUrlOf(requestId),
           })
           .catch((error: unknown) =>
             this.logger.error(
-              `auto callback for ${requestId} failed: ${error instanceof Error ? error.message : String(error)}`,
+              `auto callback for ${requestId} failed: ${messageOf(error)}`,
             ),
           );
       }, AUTO_CALLBACK_DELAY_MS);
     }
   }
 
-  async getStatus(requestId: string): Promise<RenderStatus> {
-    return this.statuses.get(requestId) ?? 'unknown';
+  async getStatus(requestId: string): Promise<RenderResult> {
+    const status = this.statuses.get(requestId) ?? 'unknown';
+    switch (status) {
+      case 'succeeded':
+        return { status, outputUrl: outputUrlOf(requestId) };
+      case 'failed':
+        return { status, error: 'provider reported failure' };
+      case 'unknown':
+        return { status };
+    }
   }
 }

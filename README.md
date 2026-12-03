@@ -23,6 +23,8 @@ NestJS 12 + MySQL(Prisma 7) + BullMQ로 만든 비동기 잡 플랫폼 레퍼런
 
 ## 1. 개요
 
+세부 문서는 `docs/`에 있다: [시스템 구조](docs/01-system-structure.md) · [제공 기능](docs/02-features.md) · [예외 처리와 에러 코드](docs/03-error-handling.md) · [공통 처리 로직과 추상화](docs/04-common-logic.md).
+
 르몽(비즈몽) Backend Engineer 공고의 "Message Queue 기반 비동기 작업" 요구를 분석해, 그 서비스의 큐 구성을 **BullMQ(Redis) 전달 + RDB 상태 정본 + 단계별 큐 + 외부 콜백**으로 추론했다. 이 레포는 그 추론을 실제로 돌아가는 코드로 옮긴 학습·포트폴리오용 구현이다.
 
 - 스택: Node 24, NestJS 12(ESM), TypeScript 6, Prisma 7(`@prisma/adapter-mariadb`), BullMQ 6(`@nestjs/bullmq`), MySQL 8, Redis, vitest, oxlint.
@@ -228,8 +230,8 @@ stateDiagram-v2
 4. **claim CAS** — `StepStateMachine.claim(stepId, epoch, WORKER_ID)`. `QUEUED`이거나 `RUNNING인데 claimed_until < NOW(3)`인 행만 잡힌다. 실패 사유 `epoch`/`not_claimable`은 로그만 남기고 끝낸다. 성공하면 `step_attempts`에 1행 추가(`started_at`은 claim UPDATE가 찍은 DB `NOW(3)`을 복사).
 5. **heartbeat 시작** — `HEARTBEAT_MS`마다 `claimed_until = NOW(3) + LEASE_MS`를 소유권 조건으로 연장한다.
 6. **취소 확인** — `isJobCancelled`가 참이면 run 없이 끝낸다(행은 이미 `cancelJob`이 CANCELLED로 바꿔 놓았다).
-7. **run** — `AbortSignal.timeout(STEP_TIMEOUT_MS)`와 `correlationId`(= jobId)를 넘겨 실행하고, 시그널이 먼저 울리면 `HangError`로 reject한다. `applySimulation`이 `simulate` 옵션에 따라 여기서 실패를 주입한다. 외부 공급자 입력에는 항상 `correlationId`가 들어간다.
-8. **정착** — `kind: 'completed'`면 `complete(stepId, owner, output, costCents)`(COMPLETED + 비용 기록 + 다음 단계 PENDING→QUEUED + 잡 상태 재계산을 한 트랜잭션에서) → 커밋 뒤 `StepDispatcher.enqueueStep(next)`. `kind: 'waiting_callback'`이면 `markWaitingCallback(stepId, owner, externalRequestId)`을 먼저 커밋하고, 성공했을 때만 트랜잭션 밖에서 `afterCommit(signal)`로 공급자를 호출한다. `afterCommit`이 실패해도 행은 이미 WAITING_CALLBACK이므로 fail 경로로 보내지 않고 로그만 남긴다(콜백 타임아웃 폴백이 복구). `kind: 'waiting_review'`면 `markWaitingReview(stepId, owner)`로 WAITING_REVIEW를 커밋하고 소유권을 풀며, 다음 단계는 add하지 않는다 — 이후는 `POST /jobs/:id/review`가 이어간다.
+7. **run** — `AbortSignal.timeout(STEP_TIMEOUT_MS)`와 `correlationId`(= jobId)를 넘겨 실행하고, 시그널이 먼저 울리면 `HangError`로 reject한다. 베이스가 `run` 직전에 `applySimulation`을 불러 `simulate` 옵션에 따른 실패를 주입하므로 처리기 본문은 시뮬레이션을 모른다. 외부 공급자 입력에는 항상 `correlationId`가 들어간다.
+8. **정착** — `kind: 'completed'`면 `complete(stepId, owner, output, costCents)`(비용은 처리기가 생략하면 `STEP_COST_CENTS[stepName]`; COMPLETED + 비용 기록 + 다음 단계 PENDING→QUEUED + 잡 상태 재계산을 한 트랜잭션에서) → 커밋 뒤 `StepDispatcher.enqueueStep(next)`. `kind: 'waiting_callback'`이면 `markWaitingCallback(stepId, owner, externalRequestId)`을 먼저 커밋하고, 성공했을 때만 트랜잭션 밖에서 `afterCommit(signal)`로 공급자를 호출한다. `afterCommit`이 실패해도 행은 이미 WAITING_CALLBACK이므로 fail 경로로 보내지 않고 로그만 남긴다(콜백 타임아웃 폴백이 복구). `kind: 'waiting_review'`면 `markWaitingReview(stepId, owner)`로 WAITING_REVIEW를 커밋하고 소유권을 풀며, 다음 단계는 add하지 않는다 — 이후는 `POST /jobs/:id/review`가 이어간다.
 9. **실패 처리**(`handleFailure`) — **맨 앞에서 429 분기**: 에러의 `status`/`statusCode`가 429(`isRateLimited`)면 `releaseClaim(stepId, owner)`로 행을 QUEUED·`attempt − 1`로 되감고 이번 시도 행을 삭제한 뒤, `Queue.rateLimit(RATE_LIMIT_PAUSE_MS)`로 그 큐 전체를 멈추고, `job.moveToDelayed(now + RATE_LIMIT_PAUSE_MS, token)` + `DelayedError`로 이 잡을 같은 시간 뒤로 보낸다. `fail`을 타지 않으니 RDB·BullMQ attempts가 소모되지 않는다. 그 외는 `classifyFailure(error)`로 TRANSIENT/HANG/PERMANENT를 정하고 `fail(stepId, owner, …)`이 RDB에서 retry/dead_letter를 결정한다. retry면 원래 에러를 rethrow해 BullMQ가 백오프 뒤 재시도하게 하고, dead_letter면 `UnrecoverableError`로 바꿔 BullMQ도 재시도를 멈추게 한다. 소유권을 잃어 `fail`이 null을 돌려주면 던지지 않고 끝낸다.
 
 `moveToDelayed` 자체가 실패하면(토큰 불일치, Redis 오류) `TransientError`로 바꿔 일반 fail 경로로 넘긴다. `finally`에서 heartbeat 타이머를 멈춘다. `RenderProcessor`만 `process`를 override해 같은 큐의 `apply-callback` 잡을 `CallbackService.apply`로 보낸다(9절). 모든 워커·콜백·스윕 로그는 `jobTag`(`src/pipeline/log-tag.ts`)의 `[job=<jobId> step=<NAME>#<epoch>/<attempt>]` 접두를 단다.
@@ -339,6 +341,8 @@ stateDiagram-v2
 | `POST /dead-letters/:stepId/retry` | — | `200 StepView` / `404` / `409` DEAD_LETTER가 아님(취소된 잡 포함) |
 | `POST /dead-letters/:stepId/discard` | — | `200 JobView` / `404` / `409` |
 | `POST /callbacks/render` | `{ providerRequestId, status: 'succeeded'\|'failed', outputUrl?, error? }` | `200 { accepted: true, duplicate }` / `400` |
+
+오류 응답은 전역 필터가 `{ statusCode, code, message, details? }`로 통일한다. 코드 목록과 분류 규칙은 [docs/03-error-handling.md](docs/03-error-handling.md).
 | `GET /queues/stats` | — | `200 { queues: { 'video-analyze': { waiting, active, delayed, failed, completed }, … 7개 }, db: { queued, oldestQueuedAgeMs } }` |
 | `GET /metrics/steps` | — | `200 StepMetrics`(아래) |
 | `GET /health` | — | `200 { ok, mysql, redis }` |
@@ -534,7 +538,7 @@ e2e는 `.env`의 MySQL·Redis를 그대로 쓰되 `QUEUE_PREFIX=nq-test`로 키�
 - **READ COMMITTED**: 모든 상태 머신 트랜잭션은 `isolationLevel: 'ReadCommitted'`. 한 행을 조건부 UPDATE 한 번으로 바꾸고 그 결과를 같은 트랜잭션에서 다시 읽는 패턴이라 REPEATABLE READ의 스냅샷이 필요 없고, 갭 락으로 인한 교착을 피한다.
 - **샌드박스 프로세서 전환 지점**: 지금 처리기는 전부 인프로세스 `WorkerHost`다(무거운 단계가 전부 스텁이라 분리 효과가 없다). CPU 바운드 단계가 생기면 그 큐만 `BullModule.registerQueue({ processors: [...] })`로 별도 프로세스에 분리한다. 샌드박스 프로세서는 DI를 못 쓰므로 `StepStateMachine` 호출을 파일 안에서 직접 구성해야 한다.
 - **보관 정리 대안**: `purgeExpired`는 1,000건씩 DELETE한다. 하루 수십만 건 이상이면 `created_at` 월 파티션을 두고 `ALTER TABLE … DROP PARTITION`이 낫다.
-- **알려진 한계(미구현)**: 콜백·검수 엔드포인트 인증 없음. 검수 대기 타임아웃·에스컬레이션 없음(`GET /jobs?status=WAITING_REVIEW`로 운영자가 본다). 취소 시 열려 있는 `step_attempts` 행을 닫지 않는다. `RenderProvider.getStatus`가 outputUrl을 돌려주지 않아 타임아웃 폴백의 `outputUrl`은 스텁 형식(`https://render.stub/<id>.mp4`) 고정. 테넌트 상한은 soft gate, `metrics.rateLimited`는 항상 0. 알람 웹훅은 실패해도 재시도하지 않는다(로그만).
+- **알려진 한계(미구현)**: 콜백·검수 엔드포인트 인증 없음. 검수 대기 타임아웃·에스컬레이션 없음(`GET /jobs?status=WAITING_REVIEW`로 운영자가 본다). 취소 시 열려 있는 `step_attempts` 행을 닫지 않는다. 테넌트 상한은 soft gate, `metrics.rateLimited`는 항상 0. 알람 웹훅은 실패해도 재시도하지 않는다(로그만).
 
 ## 15. Durable Workflow(Temporal / AWS Step Functions)로 넘어갈 때
 

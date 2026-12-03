@@ -18,3 +18,12 @@ export class HangError extends Error {
     this.name = 'HangError';
   }
 }
+
+export class RateLimitedError extends Error {
+  readonly status = 429;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'RateLimitedError';
+  }
+}

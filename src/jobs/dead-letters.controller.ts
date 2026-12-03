@@ -1,10 +1,8 @@
 import {
-  ConflictException,
   Controller,
   Get,
   HttpCode,
   HttpStatus,
-  NotFoundException,
   Param,
   Post,
 } from '@nestjs/common';
@@ -22,25 +20,13 @@ export class DeadLettersController {
 
   @Post(':stepId/retry')
   @HttpCode(HttpStatus.OK)
-  async retry(@Param('stepId') stepId: string): Promise<StepView> {
-    const result = await this.jobs.retryDeadLetter(stepId);
-    if (result === null)
-      throw new NotFoundException(`Step ${stepId} not found`);
-    if (result === 'not_dead_letter') {
-      throw new ConflictException(`Step ${stepId} is not a dead letter`);
-    }
-    return result;
+  retry(@Param('stepId') stepId: string): Promise<StepView> {
+    return this.jobs.retryDeadLetter(stepId);
   }
 
   @Post(':stepId/discard')
   @HttpCode(HttpStatus.OK)
-  async discard(@Param('stepId') stepId: string): Promise<JobView> {
-    const result = await this.jobs.discardDeadLetter(stepId);
-    if (result === null)
-      throw new NotFoundException(`Step ${stepId} not found`);
-    if (result === 'not_dead_letter') {
-      throw new ConflictException(`Step ${stepId} is not a dead letter`);
-    }
-    return result;
+  discard(@Param('stepId') stepId: string): Promise<JobView> {
+    return this.jobs.discardDeadLetter(stepId);
   }
 }

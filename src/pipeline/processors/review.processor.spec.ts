@@ -10,6 +10,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { StepDispatcher } from '../step-dispatcher.js';
 import { StepContext } from '../step-processor.base.js';
+import { StepProcessorDeps } from '../step-processor.deps.js';
 import { StepStateMachine } from '../step-state-machine.js';
 import { ReviewProcessor } from './review.processor.js';
 
@@ -64,6 +65,7 @@ async function build(): Promise<ReviewProcessor> {
   const moduleRef = await Test.createTestingModule({
     providers: [
       ReviewProcessor,
+      StepProcessorDeps,
       { provide: PrismaService, useValue: {} },
       { provide: StepStateMachine, useValue: {} },
       { provide: StepDispatcher, useValue: {} },
@@ -95,7 +97,6 @@ describe('ReviewProcessor.run', () => {
     await expect(processor.run(ctxFor(false))).resolves.toEqual({
       kind: 'completed',
       output: { skipped: true },
-      costCents: 0,
     });
   });
 

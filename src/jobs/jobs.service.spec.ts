@@ -104,34 +104,38 @@ async function build() {
 }
 
 describe('JobsService.retryDeadLetter', () => {
-  it('returns null when the step row does not exist', async () => {
+  it('throws STEP_NOT_FOUND when the step row does not exist', async () => {
     const { service, videoJobStep, sm, dispatcher } = await build();
     videoJobStep.findUnique.mockResolvedValue(null);
 
-    await expect(service.retryDeadLetter('missing')).resolves.toBeNull();
+    await expect(service.retryDeadLetter('missing')).rejects.toMatchObject({
+      code: 'STEP_NOT_FOUND',
+      status: 404,
+    });
     expect(sm.retryDeadLetter).not.toHaveBeenCalled();
     expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
   });
 
-  it("returns 'not_dead_letter' for a step of a CANCELLED job without touching the state machine", async () => {
+  it('throws STEP_NOT_DEAD_LETTER for a step of a CANCELLED job without touching the state machine', async () => {
     const { service, sm, dispatcher } = await build();
     sm.isJobCancelled.mockResolvedValue(true);
 
-    await expect(service.retryDeadLetter(STEP_ID)).resolves.toBe(
-      'not_dead_letter',
-    );
+    await expect(service.retryDeadLetter(STEP_ID)).rejects.toMatchObject({
+      code: 'STEP_NOT_DEAD_LETTER',
+      status: 409,
+    });
     expect(sm.isJobCancelled).toHaveBeenCalledWith(JOB_ID);
     expect(sm.retryDeadLetter).not.toHaveBeenCalled();
     expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
   });
 
-  it("returns 'not_dead_letter' when the state machine refuses the transition", async () => {
+  it('throws STEP_NOT_DEAD_LETTER when the state machine refuses the transition', async () => {
     const { service, sm, dispatcher } = await build();
     sm.retryDeadLetter.mockResolvedValue(null);
 
-    await expect(service.retryDeadLetter(STEP_ID)).resolves.toBe(
-      'not_dead_letter',
-    );
+    await expect(service.retryDeadLetter(STEP_ID)).rejects.toMatchObject({
+      code: 'STEP_NOT_DEAD_LETTER',
+    });
     expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
   });
 
@@ -172,21 +176,23 @@ describe('JobsService.retryDeadLetter', () => {
 });
 
 describe('JobsService.discardDeadLetter', () => {
-  it('returns null when the step row does not exist', async () => {
+  it('throws STEP_NOT_FOUND when the step row does not exist', async () => {
     const { service, videoJobStep, sm } = await build();
     videoJobStep.findUnique.mockResolvedValue(null);
 
-    await expect(service.discardDeadLetter('missing')).resolves.toBeNull();
+    await expect(service.discardDeadLetter('missing')).rejects.toMatchObject({
+      code: 'STEP_NOT_FOUND',
+    });
     expect(sm.discardDeadLetter).not.toHaveBeenCalled();
   });
 
-  it("returns 'not_dead_letter' when the state machine refuses the discard", async () => {
+  it('throws STEP_NOT_DEAD_LETTER when the state machine refuses the discard', async () => {
     const { service, sm, videoJob } = await build();
     sm.discardDeadLetter.mockResolvedValue(false);
 
-    await expect(service.discardDeadLetter(STEP_ID)).resolves.toBe(
-      'not_dead_letter',
-    );
+    await expect(service.discardDeadLetter(STEP_ID)).rejects.toMatchObject({
+      code: 'STEP_NOT_DEAD_LETTER',
+    });
     expect(videoJob.findUnique).not.toHaveBeenCalled();
   });
 
@@ -258,24 +264,24 @@ describe('JobsService.review', () => {
     expect(view).toMatchObject({ id: JOB_ID });
   });
 
-  it("approve: returns 'not_waiting' without enqueueing when the state machine refuses", async () => {
+  it('approve: throws JOB_NOT_WAITING_REVIEW without enqueueing when the state machine refuses', async () => {
     const { service, sm, dispatcher, videoJob } = await build();
     sm.approveReview.mockResolvedValue('not_waiting');
 
-    await expect(service.review(JOB_ID, { decision: 'approve' })).resolves.toBe(
-      'not_waiting',
-    );
+    await expect(
+      service.review(JOB_ID, { decision: 'approve' }),
+    ).rejects.toMatchObject({ code: 'JOB_NOT_WAITING_REVIEW', status: 409 });
     expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
     expect(videoJob.findUnique).not.toHaveBeenCalled();
   });
 
-  it('approve: returns null when the job has no REVIEW step', async () => {
+  it('approve: throws JOB_NOT_FOUND when the job has no REVIEW step', async () => {
     const { service, sm, dispatcher } = await build();
     sm.approveReview.mockResolvedValue(null);
 
     await expect(
       service.review('missing', { decision: 'approve' }),
-    ).resolves.toBeNull();
+    ).rejects.toMatchObject({ code: 'JOB_NOT_FOUND', status: 404 });
     expect(dispatcher.enqueueStep).not.toHaveBeenCalled();
   });
 
@@ -293,18 +299,18 @@ describe('JobsService.review', () => {
     expect(view).toMatchObject({ id: JOB_ID, status: 'CANCELLED' });
   });
 
-  it("reject: returns 'not_waiting' and null straight from the state machine", async () => {
+  it('reject: maps not_waiting and null from the state machine to JOB_NOT_WAITING_REVIEW and JOB_NOT_FOUND', async () => {
     const { service, sm, videoJob } = await build();
     sm.rejectReview.mockResolvedValue('not_waiting');
-    await expect(service.review(JOB_ID, { decision: 'reject' })).resolves.toBe(
-      'not_waiting',
-    );
+    await expect(
+      service.review(JOB_ID, { decision: 'reject' }),
+    ).rejects.toMatchObject({ code: 'JOB_NOT_WAITING_REVIEW' });
     expect(sm.rejectReview).toHaveBeenCalledWith(JOB_ID, null);
 
     sm.rejectReview.mockResolvedValue(null);
     await expect(
       service.review('missing', { decision: 'reject' }),
-    ).resolves.toBeNull();
+    ).rejects.toMatchObject({ code: 'JOB_NOT_FOUND' });
     expect(videoJob.findUnique).not.toHaveBeenCalled();
   });
 });

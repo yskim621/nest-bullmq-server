@@ -4,16 +4,12 @@ import { SimulateOptions } from '../jobs/jobs.schemas.js';
 import {
   HangError,
   PermanentError,
+  RateLimitedError,
   TransientError,
 } from '../pipeline/errors.js';
 
 type SimulatedStepKey =
-  | 'analyze'
-  | 'plan'
-  | 'review'
-  | 'render'
-  | 'publish'
-  | 'notify';
+  'analyze' | 'plan' | 'review' | 'render' | 'publish' | 'notify';
 
 const SIMULATE_KEY: Record<StepName, SimulatedStepKey> = {
   [StepName.ANALYZE]: 'analyze',
@@ -69,11 +65,8 @@ export async function applySimulation(
       const hits = rateLimitHits.get(key) ?? 0;
       if (hits < simulate.rateLimitedTimes) {
         rateLimitHits.set(key, hits + 1);
-        throw Object.assign(
-          new Error(
-            `simulated 429 in ${step} (hit ${hits + 1} of ${simulate.rateLimitedTimes})`,
-          ),
-          { status: 429 },
+        throw new RateLimitedError(
+          `simulated 429 in ${step} (hit ${hits + 1} of ${simulate.rateLimitedTimes})`,
         );
       }
       return;

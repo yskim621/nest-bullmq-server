@@ -180,9 +180,9 @@ export class MaintenanceService {
   }
 
   private async resolveTimedOut(row: WaitingRow): Promise<boolean> {
-    const status = await this.renderer.getStatus(row.externalRequestId);
+    const result = await this.renderer.getStatus(row.externalRequestId);
     const tag = jobTag({ jobId: row.jobId });
-    if (status === 'unknown') {
+    if (result.status === 'unknown') {
       const outcome = await this.stateMachine.requeueWaitingCallback(row.id);
       const requeued = await this.enqueueRequeued(outcome);
       if (requeued) {
@@ -194,16 +194,11 @@ export class MaintenanceService {
     }
     const applied = await this.stateMachine.applyCallback(
       row.externalRequestId,
-      status === 'succeeded'
-        ? {
-            status,
-            outputUrl: `https://render.stub/${row.externalRequestId}.mp4`,
-          }
-        : { status, error: 'provider reported failure' },
+      result,
     );
     if (applied.result !== 'applied') return false;
     this.logger.log(
-      `${tag} callback ${row.externalRequestId} resolved from provider status ${status}`,
+      `${tag} callback ${row.externalRequestId} resolved from provider status ${result.status}`,
     );
     if (applied.next) {
       await this.dispatcher.enqueueStep(applied.next, applied.next.priority);

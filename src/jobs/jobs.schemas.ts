@@ -34,8 +34,6 @@ export const createJobSchema = z.object({
 
 export type CreateJobDto = z.infer<typeof createJobSchema>;
 
-export const idempotencyKeySchema = z.string().min(1).max(128);
-
 export const listJobsQuerySchema = z.object({
   status: z.enum(JobStatus).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),

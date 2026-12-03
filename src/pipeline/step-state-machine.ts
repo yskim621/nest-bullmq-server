@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { messageOf } from '../common/error-message.js';
 import { ALERT_SINK } from '../alerts/alert.types.js';
 import type { AlertSink, DeadLetterAlert } from '../alerts/alert.types.js';
 import { AppConfig } from '../config/env.js';
@@ -78,6 +79,8 @@ type WithAlert<T> = { result: T; alert?: DeadLetterAlert };
 const TX_OPTIONS = {
   isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
 };
+const CLEAR_CLAIM = Prisma.sql`claimed_by = NULL, claimed_until = NULL`;
+const CLEAR_FAILURE = Prisma.sql`failure_class = NULL, last_error = NULL`;
 const MAX_HANGS_PER_EPOCH = 2;
 const TERMINAL_JOB_STATUSES: ReadonlySet<JobStatus> = new Set([
   JobStatus.COMPLETED,
@@ -196,7 +199,7 @@ export class StepStateMachine {
       if (!step) return false;
       const affected = await tx.$executeRaw`
         UPDATE video_job_steps
-        SET status = ${StepStatus.QUEUED}, attempt = attempt - 1, claimed_by = NULL, claimed_until = NULL,
+        SET status = ${StepStatus.QUEUED}, attempt = attempt - 1, ${CLEAR_CLAIM},
             available_at = NOW(3), updated_at = NOW(3)
         WHERE ${this.ownedBy(stepId, owner)}`;
       if (affected === 0) return false;
@@ -234,12 +237,11 @@ export class StepStateMachine {
     costCents = 0,
   ): Promise<AdvanceResult | null> {
     return this.prisma.$transaction(async (tx) => {
-      const affected = await tx.$executeRaw`
-        UPDATE video_job_steps
-        SET status = ${StepStatus.COMPLETED}, output = ${JSON.stringify(output)},
-            failure_class = NULL, last_error = NULL,
-            finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
-        WHERE ${this.ownedBy(stepId, owner)}`;
+      const affected = await this.markCompleted(
+        tx,
+        this.ownedBy(stepId, owner),
+        output,
+      );
       if (affected === 0) return null;
       const step = await tx.videoJobStep.findUniqueOrThrow({
         where: { id: stepId },
@@ -264,35 +266,27 @@ export class StepStateMachine {
       const step = await tx.videoJobStep.findUnique({ where: { id: stepId } });
       if (!step || !this.isOwnedBy(step, owner)) return { result: null };
       const decision = await this.decideRetry(tx, step, failure.failureClass);
-      const affected =
-        decision === 'retry'
-          ? await tx.$executeRaw`
-              UPDATE video_job_steps
-              SET status = ${StepStatus.QUEUED},
-                  available_at = DATE_ADD(NOW(3), INTERVAL ${this.backoffMicros(step.attempt)} MICROSECOND),
-                  claimed_by = NULL, claimed_until = NULL,
-                  failure_class = ${failure.failureClass}, last_error = ${failure.error}, updated_at = NOW(3)
-              WHERE ${this.ownedBy(stepId, owner)}`
-          : await tx.$executeRaw`
-              UPDATE video_job_steps
-              SET status = ${StepStatus.DEAD_LETTER}, finished_at = NOW(3),
-                  claimed_by = NULL, claimed_until = NULL,
-                  failure_class = ${failure.failureClass}, last_error = ${failure.error}, updated_at = NOW(3)
-              WHERE ${this.ownedBy(stepId, owner)}`;
+      const guard = this.ownedBy(stepId, owner);
+      if (decision === 'dead_letter') {
+        const dead = await this.markDeadLetter(
+          tx,
+          step,
+          guard,
+          failure.failureClass,
+          failure.error,
+        );
+        return dead ? { result: { decision }, alert: dead } : { result: null };
+      }
+      const affected = await tx.$executeRaw`
+        UPDATE video_job_steps
+        SET status = ${StepStatus.QUEUED},
+            available_at = DATE_ADD(NOW(3), INTERVAL ${this.backoffMicros(step.attempt)} MICROSECOND),
+            ${CLEAR_CLAIM},
+            failure_class = ${failure.failureClass}, last_error = ${failure.error}, updated_at = NOW(3)
+        WHERE ${guard}`;
       if (affected === 0) return { result: null };
       await this.finishAttempt(tx, step, failure.failureClass, failure.error);
-      const job = await this.syncJob(tx, step.jobId);
-      if (decision === 'dead_letter') {
-        return {
-          result: { decision },
-          alert: this.deadLetterAlert(
-            step,
-            job.tenantId,
-            failure.failureClass,
-            failure.error,
-          ),
-        };
-      }
+      await this.syncJob(tx, step.jobId);
       const updated = await tx.videoJobStep.findUniqueOrThrow({
         where: { id: stepId },
         select: { availableAt: true },
@@ -327,7 +321,7 @@ export class StepStateMachine {
     return this.prisma.$transaction(async (tx) => {
       const affected = await tx.$executeRaw`
         UPDATE video_job_steps
-        SET status = ${StepStatus.WAITING_REVIEW}, claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
+        SET status = ${StepStatus.WAITING_REVIEW}, ${CLEAR_CLAIM}, updated_at = NOW(3)
         WHERE ${this.ownedBy(stepId, owner)}`;
       if (affected === 0) return false;
       const step = await tx.videoJobStep.findUniqueOrThrow({
@@ -374,7 +368,7 @@ export class StepStateMachine {
       const affected = await tx.$executeRaw`
         UPDATE video_job_steps
         SET status = ${StepStatus.COMPLETED}, output = ${output},
-            failure_class = NULL, last_error = NULL, finished_at = NOW(3), updated_at = NOW(3)
+            ${CLEAR_FAILURE}, finished_at = NOW(3), updated_at = NOW(3)
         WHERE id = ${review.id} AND status = ${StepStatus.WAITING_REVIEW}`;
       if (affected === 0) return 'not_waiting';
       await this.finishAttempt(tx, review, AttemptOutcome.COMPLETED, null);
@@ -418,21 +412,18 @@ export class StepStateMachine {
       if (step.status !== StepStatus.WAITING_CALLBACK)
         return { result: { result: 'not_waiting' } };
 
+      const guard = Prisma.sql`id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
       if (result.status === 'succeeded') {
-        const output = JSON.stringify({ outputUrl: result.outputUrl ?? null });
-        const affected = await tx.$executeRaw`
-          UPDATE video_job_steps
-          SET status = ${StepStatus.COMPLETED}, output = ${output},
-              failure_class = NULL, last_error = NULL,
-              finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
-          WHERE id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
+        const affected = await this.markCompleted(tx, guard, {
+          outputUrl: result.outputUrl ?? null,
+        });
         if (affected === 0) return { result: { result: 'not_waiting' } };
         await this.finishAttempt(
           tx,
           step,
           AttemptOutcome.COMPLETED,
           null,
-          STEP_COST_CENTS.RENDER,
+          STEP_COST_CENTS[step.name],
         );
         return {
           result: { result: 'applied', ...(await this.advance(tx, step)) },
@@ -440,22 +431,17 @@ export class StepStateMachine {
       }
 
       const error = result.error ?? 'callback failed';
-      const affected = await tx.$executeRaw`
-        UPDATE video_job_steps
-        SET status = ${StepStatus.DEAD_LETTER}, failure_class = ${FailureClass.PERMANENT}, last_error = ${error},
-            finished_at = NOW(3), claimed_by = NULL, claimed_until = NULL, updated_at = NOW(3)
-        WHERE id = ${step.id} AND status = ${StepStatus.WAITING_CALLBACK}`;
-      if (affected === 0) return { result: { result: 'not_waiting' } };
-      await this.finishAttempt(tx, step, AttemptOutcome.PERMANENT, error);
-      const job = await this.syncJob(tx, step.jobId);
+      const dead = await this.markDeadLetter(
+        tx,
+        step,
+        guard,
+        FailureClass.PERMANENT,
+        error,
+      );
+      if (!dead) return { result: { result: 'not_waiting' } };
       return {
         result: { result: 'applied', next: null, jobCompleted: false },
-        alert: this.deadLetterAlert(
-          step,
-          job.tenantId,
-          FailureClass.PERMANENT,
-          error,
-        ),
+        alert: dead,
       };
     });
   }
@@ -496,8 +482,7 @@ export class StepStateMachine {
       const affected = await tx.$executeRaw`
         UPDATE video_job_steps
         SET status = ${StepStatus.QUEUED}, epoch = epoch + 1, attempt = 0, available_at = NOW(3),
-            failure_class = NULL, last_error = NULL, claimed_by = NULL, claimed_until = NULL,
-            finished_at = NULL, updated_at = NOW(3)
+            ${CLEAR_FAILURE}, ${CLEAR_CLAIM}, finished_at = NULL, updated_at = NOW(3)
         WHERE id = ${stepId} AND status = ${StepStatus.DEAD_LETTER}`;
       if (affected === 0) return null;
       const step = await tx.videoJobStep.findUniqueOrThrow({
@@ -577,36 +562,64 @@ export class StepStateMachine {
     failureClass: FailureClass,
     error: string,
   ): Promise<WithAlert<NextStep | 'dead_letter' | null>> {
-    const retry = step.attempt < step.maxAttempts;
-    const affected = retry
-      ? await tx.$executeRaw`
-          UPDATE video_job_steps
-          SET status = ${StepStatus.QUEUED}, epoch = epoch + 1, claimed_by = NULL, claimed_until = NULL,
-              available_at = NOW(3), failure_class = ${failureClass}, last_error = ${error}, updated_at = NOW(3)
-          WHERE id = ${step.id} AND ${guard}`
-      : await tx.$executeRaw`
-          UPDATE video_job_steps
-          SET status = ${StepStatus.DEAD_LETTER}, claimed_by = NULL, claimed_until = NULL,
-              finished_at = NOW(3), failure_class = ${failureClass}, last_error = ${error}, updated_at = NOW(3)
-          WHERE id = ${step.id} AND ${guard}`;
+    const fullGuard = Prisma.sql`id = ${step.id} AND ${guard}`;
+    if (step.attempt >= step.maxAttempts) {
+      const dead = await this.markDeadLetter(
+        tx,
+        step,
+        fullGuard,
+        failureClass,
+        error,
+      );
+      return dead ? { result: 'dead_letter', alert: dead } : { result: null };
+    }
+    const affected = await tx.$executeRaw`
+      UPDATE video_job_steps
+      SET status = ${StepStatus.QUEUED}, epoch = epoch + 1, ${CLEAR_CLAIM},
+          available_at = NOW(3), failure_class = ${failureClass}, last_error = ${error}, updated_at = NOW(3)
+      WHERE ${fullGuard}`;
     if (affected === 0) return { result: null };
     await this.finishAttempt(tx, step, failureClass, error);
     const job = await this.syncJob(tx, step.jobId);
-    if (retry) {
-      return {
-        result: {
-          id: step.id,
-          jobId: step.jobId,
-          name: step.name,
-          epoch: step.epoch + 1,
-          priority: job.priority,
-        },
-      };
-    }
     return {
-      result: 'dead_letter',
-      alert: this.deadLetterAlert(step, job.tenantId, failureClass, error),
+      result: {
+        id: step.id,
+        jobId: step.jobId,
+        name: step.name,
+        epoch: step.epoch + 1,
+        priority: job.priority,
+      },
     };
+  }
+
+  private markCompleted(
+    tx: Tx,
+    guard: Prisma.Sql,
+    output: Prisma.InputJsonValue,
+  ): Promise<number> {
+    return tx.$executeRaw`
+      UPDATE video_job_steps
+      SET status = ${StepStatus.COMPLETED}, output = ${JSON.stringify(output)},
+          ${CLEAR_FAILURE}, ${CLEAR_CLAIM}, finished_at = NOW(3), updated_at = NOW(3)
+      WHERE ${guard}`;
+  }
+
+  private async markDeadLetter(
+    tx: Tx,
+    step: DeadLetterStep,
+    guard: Prisma.Sql,
+    failureClass: FailureClass,
+    error: string,
+  ): Promise<DeadLetterAlert | null> {
+    const affected = await tx.$executeRaw`
+      UPDATE video_job_steps
+      SET status = ${StepStatus.DEAD_LETTER}, ${CLEAR_CLAIM}, finished_at = NOW(3),
+          failure_class = ${failureClass}, last_error = ${error}, updated_at = NOW(3)
+      WHERE ${guard}`;
+    if (affected === 0) return null;
+    await this.finishAttempt(tx, step, failureClass, error);
+    const job = await this.syncJob(tx, step.jobId);
+    return this.deadLetterAlert(step, job.tenantId, failureClass, error);
   }
 
   private async withDeadLetterAlert<T>(
@@ -622,7 +635,7 @@ export class StepStateMachine {
       .deadLetter(alert)
       .catch((error: unknown) =>
         this.logger.error(
-          `dead-letter alert for job ${alert.jobId} step ${alert.stepId} failed: ${error instanceof Error ? error.message : String(error)}`,
+          `dead-letter alert for job ${alert.jobId} step ${alert.stepId} failed: ${messageOf(error)}`,
         ),
       );
   }
@@ -649,7 +662,7 @@ export class StepStateMachine {
   private async cancelRemaining(tx: Tx, jobId: string): Promise<void> {
     await tx.$executeRaw`
       UPDATE video_job_steps
-      SET status = ${StepStatus.CANCELLED}, claimed_by = NULL, claimed_until = NULL,
+      SET status = ${StepStatus.CANCELLED}, ${CLEAR_CLAIM},
           finished_at = NOW(3), updated_at = NOW(3)
       WHERE job_id = ${jobId} AND status IN (${Prisma.join(NON_TERMINAL_STEP_STATUSES)})`;
     await this.syncJob(tx, jobId, JobStatus.CANCELLED);

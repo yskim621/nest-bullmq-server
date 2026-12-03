@@ -1,26 +1,20 @@
-import { Processor } from '@nestjs/bullmq';
 import { Inject } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { Job, UnrecoverableError } from 'bullmq';
 import { CallbackService } from '../../callbacks/callbacks.service.js';
-import { AppConfig, loadConfig } from '../../config/env.js';
 import { StepName } from '../../generated/prisma/enums.js';
-import { PrismaService } from '../../prisma/prisma.service.js';
 import { RENDER_PROVIDER } from '../../providers/interfaces.js';
 import type { RenderProvider } from '../../providers/interfaces.js';
-import { applySimulation } from '../../providers/simulation.js';
-import { JOB_NAMES, QUEUE_NAMES } from '../../queue/queue.constants.js';
-import { workerOptionsFor } from '../../queue/worker-options.js';
+import { JOB_NAMES } from '../../queue/queue.constants.js';
 import { TransientError } from '../errors.js';
 import { buildStepJobId } from '../job-id.js';
-import { StepDispatcher } from '../step-dispatcher.js';
 import {
   StepContext,
   StepJobData,
   StepOutcome,
   StepProcessorBase,
 } from '../step-processor.base.js';
-import { StepStateMachine } from '../step-state-machine.js';
+import { StepProcessor } from '../step-processor.decorator.js';
+import { StepProcessorDeps } from '../step-processor.deps.js';
 
 export type ApplyCallbackJobData = { providerRequestId: string };
 
@@ -29,22 +23,16 @@ export type RenderJob = Pick<
   'name' | 'data' | 'opts' | 'moveToDelayed'
 >;
 
-@Processor(
-  QUEUE_NAMES.RENDER,
-  workerOptionsFor(StepName.RENDER, loadConfig(process.env)),
-)
+@StepProcessor(StepName.RENDER)
 export class RenderProcessor extends StepProcessorBase {
   readonly stepName = StepName.RENDER;
 
   constructor(
-    prisma: PrismaService,
-    stateMachine: StepStateMachine,
-    dispatcher: StepDispatcher,
-    config: ConfigService<AppConfig, true>,
+    deps: StepProcessorDeps,
     @Inject(RENDER_PROVIDER) private readonly renderer: RenderProvider,
     private readonly callbacks: CallbackService,
   ) {
-    super(prisma, stateMachine, dispatcher, config);
+    super(deps);
   }
 
   override async process(job: RenderJob, token?: string): Promise<void> {
@@ -71,13 +59,6 @@ export class RenderProcessor extends StepProcessorBase {
   }
 
   async run(ctx: StepContext): Promise<StepOutcome> {
-    await applySimulation(
-      this.stepName,
-      ctx.simulate,
-      ctx.attemptsTotal,
-      ctx.signal,
-      ctx.job.id,
-    );
     const plan = await this.prisma.videoJobStep.findUnique({
       where: { jobId_name: { jobId: ctx.job.id, name: StepName.PLAN } },
       select: { output: true },

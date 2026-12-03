@@ -11,6 +11,7 @@ import {
   StepStatus,
 } from '../generated/prisma/enums.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { STEP_COST_CENTS } from '../providers/costs.js';
 import { HangError, TransientError } from './errors.js';
 import { StepDispatcher } from './step-dispatcher.js';
 import {
@@ -19,6 +20,7 @@ import {
   StepOutcome,
   StepProcessorBase,
 } from './step-processor.base.js';
+import { StepProcessorDeps } from './step-processor.deps.js';
 import { NextStep, StepStateMachine } from './step-state-machine.js';
 
 const WORKER_ID = 'worker-test';
@@ -141,6 +143,7 @@ async function build(
   const moduleRef = await Test.createTestingModule({
     providers: [
       TestProcessor,
+      StepProcessorDeps,
       { provide: PrismaService, useValue: { videoJobStep: { findUnique } } },
       { provide: StepStateMachine, useValue: sm },
       { provide: StepDispatcher, useValue: dispatcher },
@@ -238,7 +241,12 @@ describe('StepProcessorBase.processStep', () => {
 
     await processor.processStep(stepJob());
 
-    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true }, 0);
+    expect(sm.complete).toHaveBeenCalledWith(
+      STEP_ID,
+      owner,
+      { ok: true },
+      STEP_COST_CENTS.ANALYZE,
+    );
     expect(dispatcher.enqueueStep).toHaveBeenCalledWith(next, 7);
     expect(order).toEqual(['complete', 'enqueue']);
     expect(sm.fail).not.toHaveBeenCalled();
@@ -249,12 +257,12 @@ describe('StepProcessorBase.processStep', () => {
     processor.runImpl.mockResolvedValue({
       kind: 'completed',
       output: { ok: true },
-      costCents: 5,
+      costCents: 9,
     });
 
     await processor.processStep(stepJob());
 
-    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true }, 5);
+    expect(sm.complete).toHaveBeenCalledWith(STEP_ID, owner, { ok: true }, 9);
   });
 
   it('does not enqueue anything when the job is completed (no next step)', async () => {

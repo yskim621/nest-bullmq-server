@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { DomainError } from '../common/errors/domain-error.js';
 import {
   Prisma,
   StepAttempt,
@@ -20,14 +21,35 @@ import {
 } from './job-view.js';
 import { CreateJobDto, ReviewDecisionDto } from './jobs.schemas.js';
 
-export type SubmitResult =
-  { kind: 'created' | 'replayed'; job: JobView } | { kind: 'conflict' };
+export type SubmitResult = { kind: 'created' | 'replayed'; job: JobView };
 
 type JobWithSteps = VideoJob & { steps: VideoJobStep[] };
 
 const STEPS_BY_SEQ = {
   steps: { orderBy: { seq: 'asc' } },
 } satisfies Prisma.VideoJobInclude;
+
+function jobNotFound(id: string): DomainError {
+  return new DomainError('JOB_NOT_FOUND', `Job ${id} not found`);
+}
+
+function stepNotFound(id: string): DomainError {
+  return new DomainError('STEP_NOT_FOUND', `Step ${id} not found`);
+}
+
+function notDeadLetter(id: string): DomainError {
+  return new DomainError(
+    'STEP_NOT_DEAD_LETTER',
+    `Step ${id} is not a dead letter`,
+  );
+}
+
+function notWaitingReview(id: string): DomainError {
+  return new DomainError(
+    'JOB_NOT_WAITING_REVIEW',
+    `Job ${id} is not waiting for review`,
+  );
+}
 
 @Injectable()
 export class JobsService {
@@ -83,12 +105,13 @@ export class JobsService {
     return { kind: 'created', job: await this.withAttempts(stored) };
   }
 
-  async get(id: string): Promise<JobView | null> {
+  async get(id: string): Promise<JobView> {
     const job = await this.prisma.videoJob.findUnique({
       where: { id },
       include: STEPS_BY_SEQ,
     });
-    return job ? this.withAttempts(job) : null;
+    if (!job) throw jobNotFound(id);
+    return this.withAttempts(job);
   }
 
   async list(status?: JobStatus, limit = 50): Promise<JobView[]> {
@@ -112,7 +135,7 @@ export class JobsService {
     return jobs.map((job) => toJobView(job, byJob.get(job.id) ?? []));
   }
 
-  async cancel(id: string): Promise<JobView | 'terminal' | null> {
+  async cancel(id: string): Promise<JobView> {
     const { cancelled, removable } = await this.stateMachine.cancelJob(id);
     if (cancelled) {
       await Promise.all(
@@ -120,27 +143,31 @@ export class JobsService {
       );
     }
     const view = await this.get(id);
-    if (!view) return null;
-    return cancelled ? view : 'terminal';
+    if (!cancelled) {
+      throw new DomainError(
+        'JOB_ALREADY_TERMINAL',
+        `Job ${id} is already in a terminal state`,
+      );
+    }
+    return view;
   }
 
-  async review(
-    id: string,
-    body: ReviewDecisionDto,
-  ): Promise<JobView | 'not_waiting' | null> {
+  async review(id: string, body: ReviewDecisionDto): Promise<JobView> {
     if (body.decision === 'reject') {
       const rejected = await this.stateMachine.rejectReview(
         id,
         body.note ?? null,
       );
-      if (rejected !== true) return rejected;
+      if (rejected === null) throw jobNotFound(id);
+      if (rejected === 'not_waiting') throw notWaitingReview(id);
       return this.get(id);
     }
     const approved = await this.stateMachine.approveReview(id, {
       plan: body.plan ?? null,
       note: body.note ?? null,
     });
-    if (approved === null || approved === 'not_waiting') return approved;
+    if (approved === null) throw jobNotFound(id);
+    if (approved === 'not_waiting') throw notWaitingReview(id);
     if (approved.next) {
       await this.dispatcher.enqueueStep(approved.next, approved.next.priority);
     }
@@ -159,15 +186,13 @@ export class JobsService {
     return steps.map(toDeadLetterView);
   }
 
-  async retryDeadLetter(
-    stepId: string,
-  ): Promise<StepView | 'not_dead_letter' | null> {
+  async retryDeadLetter(stepId: string): Promise<StepView> {
     const step = await this.findStepJob(stepId);
-    if (!step) return null;
+    if (!step) throw stepNotFound(stepId);
     if (await this.stateMachine.isJobCancelled(step.jobId))
-      return 'not_dead_letter';
+      throw notDeadLetter(stepId);
     const next = await this.stateMachine.retryDeadLetter(stepId);
-    if (!next) return 'not_dead_letter';
+    if (!next) throw notDeadLetter(stepId);
     const requeued = await this.prisma.videoJobStep.findUniqueOrThrow({
       where: { id: stepId },
     });
@@ -175,13 +200,11 @@ export class JobsService {
     return toStepView(requeued);
   }
 
-  async discardDeadLetter(
-    stepId: string,
-  ): Promise<JobView | 'not_dead_letter' | null> {
+  async discardDeadLetter(stepId: string): Promise<JobView> {
     const step = await this.findStepJob(stepId);
-    if (!step) return null;
+    if (!step) throw stepNotFound(stepId);
     const discarded = await this.stateMachine.discardDeadLetter(stepId);
-    if (!discarded) return 'not_dead_letter';
+    if (!discarded) throw notDeadLetter(stepId);
     return this.get(step.jobId);
   }
 
@@ -203,7 +226,12 @@ export class JobsService {
     job: JobWithSteps,
     fingerprint: string,
   ): Promise<SubmitResult> {
-    if (job.requestFingerprint !== fingerprint) return { kind: 'conflict' };
+    if (job.requestFingerprint !== fingerprint) {
+      throw new DomainError(
+        'IDEMPOTENCY_KEY_REUSED',
+        'Idempotency-Key was already used with a different request body',
+      );
+    }
     return { kind: 'replayed', job: await this.withAttempts(job) };
   }
 

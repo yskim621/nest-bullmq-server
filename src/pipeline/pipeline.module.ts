@@ -8,6 +8,7 @@ import { PlanProcessor } from './processors/plan.processor.js';
 import { PublishProcessor } from './processors/publish.processor.js';
 import { RenderProcessor } from './processors/render.processor.js';
 import { ReviewProcessor } from './processors/review.processor.js';
+import { StepProcessorDeps } from './step-processor.deps.js';
 import { StepStateMachine } from './step-state-machine.js';
 
 const STEP_PROCESSORS = [
@@ -28,7 +29,7 @@ export class PipelineModule {
       imports: [QueueModule, ProvidersModule, CallbacksModule],
       providers: [
         StepStateMachine,
-        ...(options.workers ? STEP_PROCESSORS : []),
+        ...(options.workers ? [StepProcessorDeps, ...STEP_PROCESSORS] : []),
       ],
       exports: [StepStateMachine, QueueModule],
     };

@@ -2,17 +2,21 @@ import { WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DelayedError, Job, UnrecoverableError } from 'bullmq';
+import { messageOf } from '../common/error-message.js';
 import { AppConfig } from '../config/env.js';
 import { Prisma, VideoJob, VideoJobStep } from '../generated/prisma/client.js';
 import { StepName } from '../generated/prisma/enums.js';
 import { SimulateOptions, simulateSchema } from '../jobs/jobs.schemas.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { STEP_COST_CENTS } from '../providers/costs.js';
+import { applySimulation } from '../providers/simulation.js';
 import { JOB_NAMES } from '../queue/queue.constants.js';
 import { HangError, TransientError } from './errors.js';
 import { classifyFailure, isRateLimited } from './failure-classifier.js';
 import { parseStepJobId } from './job-id.js';
 import { jobTag } from './log-tag.js';
 import { StepDispatcher } from './step-dispatcher.js';
+import { StepProcessorDeps } from './step-processor.deps.js';
 import { StepOwner, StepStateMachine } from './step-state-machine.js';
 
 export type StepContext = {
@@ -41,9 +45,7 @@ export type StepJob = Pick<
   'name' | 'data' | 'opts' | 'moveToDelayed'
 >;
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+type StepRow = VideoJobStep & { job: VideoJob };
 
 function withTimeout<T>(
   promise: Promise<T>,
@@ -67,15 +69,18 @@ function withTimeout<T>(
 @Injectable()
 export abstract class StepProcessorBase extends WorkerHost {
   protected readonly logger = new Logger(this.constructor.name);
+  protected readonly prisma: PrismaService;
+  protected readonly stateMachine: StepStateMachine;
+  protected readonly dispatcher: StepDispatcher;
+  protected readonly config: ConfigService<AppConfig, true>;
   abstract readonly stepName: StepName;
 
-  constructor(
-    protected readonly prisma: PrismaService,
-    protected readonly stateMachine: StepStateMachine,
-    protected readonly dispatcher: StepDispatcher,
-    protected readonly config: ConfigService<AppConfig, true>,
-  ) {
+  constructor(deps: StepProcessorDeps) {
     super();
+    this.prisma = deps.prisma;
+    this.stateMachine = deps.stateMachine;
+    this.dispatcher = deps.dispatcher;
+    this.config = deps.config;
   }
 
   abstract run(ctx: StepContext): Promise<StepOutcome>;
@@ -95,46 +100,19 @@ export abstract class StepProcessorBase extends WorkerHost {
     if (!parsed) {
       throw new UnrecoverableError(`malformed step jobId "${job.opts.jobId}"`);
     }
-
     const queuedTag = jobTag({
       jobId: job.data.jobId,
       stepName: this.stepName,
       epoch: parsed.epoch,
     });
-    const row = await this.prisma.videoJobStep.findUnique({
-      where: { id: job.data.stepId },
-      include: { job: true },
-    });
-    if (!row) {
-      this.logger.warn(
-        `${queuedTag} step ${job.data.stepId} not found; skipping`,
-      );
-      return;
-    }
-    if (row.epoch !== parsed.epoch) {
-      this.logger.log(
-        `${queuedTag} step ${row.id} is at epoch ${row.epoch}, job carries ${parsed.epoch}; skipping stale job`,
-      );
-      return;
-    }
 
-    const active = await this.stateMachine.countActiveForTenant(
-      row.job.tenantId,
-      row.jobId,
+    const row = await this.loadCurrentRow(
+      job.data.stepId,
+      parsed.epoch,
+      queuedTag,
     );
-    const maxActive = this.config.get('TENANT_MAX_ACTIVE', { infer: true });
-    if (active >= maxActive) {
-      const deferMs = this.config.get('TENANT_DEFER_MS', { infer: true });
-      this.logger.log(
-        `${queuedTag} tenant ${row.job.tenantId} has ${active} running steps (max ${maxActive}); step ${row.id} deferred ${deferMs}ms`,
-      );
-      await this.defer(
-        job,
-        token,
-        deferMs,
-        `${queuedTag} tenant gate for step ${row.id}`,
-      );
-    }
+    if (!row) return;
+    await this.gateTenant(row, job, token, queuedTag);
 
     const workerId = this.config.get('WORKER_ID', { infer: true });
     const claimed = await this.stateMachine.claim(
@@ -162,23 +140,8 @@ export abstract class StepProcessorBase extends WorkerHost {
         this.logger.log(`${tag} job cancelled; abandoning step ${step.id}`);
         return;
       }
-      const simulate = simulateSchema.nullable().parse(row.job.simulate);
-      const timeoutMs = this.config.get('STEP_TIMEOUT_MS', { infer: true });
-      const signal = AbortSignal.timeout(timeoutMs);
-      const outcome = await withTimeout(
-        this.run({
-          job: row.job,
-          step,
-          attempt: step.attempt,
-          attemptsTotal: claimed.attemptsTotal,
-          simulate,
-          signal,
-          correlationId: step.jobId,
-        }),
-        signal,
-        timeoutMs,
-      );
-      await this.settle(step.id, owner, outcome, signal, tag);
+      const outcome = await this.execute(row.job, step, claimed.attemptsTotal);
+      await this.settle(step.id, owner, outcome, tag);
     } catch (error) {
       await this.handleFailure(step.id, owner, error, job, token, tag);
     } finally {
@@ -186,11 +149,89 @@ export abstract class StepProcessorBase extends WorkerHost {
     }
   }
 
+  private async loadCurrentRow(
+    stepId: string,
+    epoch: number,
+    queuedTag: string,
+  ): Promise<StepRow | null> {
+    const row = await this.prisma.videoJobStep.findUnique({
+      where: { id: stepId },
+      include: { job: true },
+    });
+    if (!row) {
+      this.logger.warn(`${queuedTag} step ${stepId} not found; skipping`);
+      return null;
+    }
+    if (row.epoch !== epoch) {
+      this.logger.log(
+        `${queuedTag} step ${row.id} is at epoch ${row.epoch}, job carries ${epoch}; skipping stale job`,
+      );
+      return null;
+    }
+    return row;
+  }
+
+  private async gateTenant(
+    row: StepRow,
+    job: StepJob,
+    token: string | undefined,
+    queuedTag: string,
+  ): Promise<void> {
+    const active = await this.stateMachine.countActiveForTenant(
+      row.job.tenantId,
+      row.jobId,
+    );
+    const maxActive = this.config.get('TENANT_MAX_ACTIVE', { infer: true });
+    if (active < maxActive) return;
+    const deferMs = this.config.get('TENANT_DEFER_MS', { infer: true });
+    this.logger.log(
+      `${queuedTag} tenant ${row.job.tenantId} has ${active} running steps (max ${maxActive}); step ${row.id} deferred ${deferMs}ms`,
+    );
+    await this.defer(
+      job,
+      token,
+      deferMs,
+      `${queuedTag} tenant gate for step ${row.id}`,
+    );
+  }
+
+  private async execute(
+    job: VideoJob,
+    step: VideoJobStep,
+    attemptsTotal: number,
+  ): Promise<{ outcome: StepOutcome; signal: AbortSignal }> {
+    const simulate = simulateSchema.nullable().parse(job.simulate);
+    const timeoutMs = this.config.get('STEP_TIMEOUT_MS', { infer: true });
+    const signal = AbortSignal.timeout(timeoutMs);
+    const outcome = await withTimeout(
+      (async () => {
+        await applySimulation(
+          this.stepName,
+          simulate,
+          attemptsTotal,
+          signal,
+          job.id,
+        );
+        return this.run({
+          job,
+          step,
+          attempt: step.attempt,
+          attemptsTotal,
+          simulate,
+          signal,
+          correlationId: step.jobId,
+        });
+      })(),
+      signal,
+      timeoutMs,
+    );
+    return { outcome, signal };
+  }
+
   private async settle(
     stepId: string,
     owner: StepOwner,
-    outcome: StepOutcome,
-    signal: AbortSignal,
+    { outcome, signal }: { outcome: StepOutcome; signal: AbortSignal },
     tag: string,
   ): Promise<void> {
     if (outcome.kind === 'waiting_callback') {
@@ -227,7 +268,7 @@ export abstract class StepProcessorBase extends WorkerHost {
       stepId,
       owner,
       outcome.output,
-      outcome.costCents ?? 0,
+      outcome.costCents ?? STEP_COST_CENTS[this.stepName],
     );
     if (!result) {
       this.logger.warn(`${tag} step ${stepId} lost ownership before COMPLETED`);
